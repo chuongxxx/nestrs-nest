@@ -148,6 +148,17 @@ fn scanner_registers_nested_imports_depth_first_and_deduplicates_diamonds() {
         ["Root", "Left", "Shared", "Right"]
     );
     block_on(scanner.scanModulesForDependencies(&modules, &[])).unwrap();
+    scanner.insertController(NativeProvider::new(ProviderRegistration::class::<Handler>(
+        "Handler", Scope::DEFAULT, None,
+    )), &modules[0].token()).unwrap();
+    assert_eq!(modules[0].controllers()[0].0, InjectionToken::of::<Handler>());
+    assert!(modules[1].controllers().is_empty());
+    assert!(scanner.isCustomProvider(&alias()));
+    assert!(!scanner.isCustomProvider(&scoped_guard()));
+    assert!(!scanner.isDynamicModule(&root));
+    assert!(scanner.isDynamicModule(&ModuleDefinition::dynamic_module(ModuleMetadata::new::<Root>("Root"))));
+    scanner.calculateModulesDistance(&modules[0]);
+    assert_eq!(modules.iter().map(|m| m.distance()).collect::<Vec<_>>(), [1,2,3,2]);
     assert!(Arc::ptr_eq(
         &modules[1].imports()[0],
         &modules[3].imports()[0]
@@ -384,4 +395,43 @@ fn scanning_ready_module_does_not_replace_bootstrapped_provider_generation() {
         &same.getProviderByKey(&key).unwrap()
     ));
     assert!(!old.isDetached());
+}
+
+#[test]
+fn scanner_rejects_class_watermarks_before_publication() {
+    use crate::{injector::NestContainer, scanner::DependenciesScanner, interfaces::{ModuleDefinition, ModuleMetadata}};
+    use nest_common::constants::*;
+    for (key, label) in [(INJECTABLE_WATERMARK, "@Injectable"), (CONTROLLER_WATERMARK, "@Controller"), (CATCH_WATERMARK, "@Catch")] {
+        let container = Arc::new(NestContainer::default());
+        let scanner = DependenciesScanner::new(container.clone());
+        let mut m = ModuleMetadata::new::<u32>("BadImport");
+        m.module.metadata.push(nest_common::NativeMetadataEntry {
+            key: key.into(), method: None, value: nest_common::MetadataValue::Bool(true),
+        });
+        let error = block_on(scanner.insertModule(&ModuleDefinition::static_module(m))).err().unwrap();
+        assert!(error.contains(label) && error.contains("BadImport"));
+        assert!(container.getModules().is_empty());
+    }
+}
+
+#[test]
+fn deep_hash_override_matches_dynamic_registration_identity() {
+    use crate::injector::container::{ContextOptions, NestContainer};
+    use crate::interfaces::module_definition_interface::{ModuleDefinition, ModuleMetadata};
+    use crate::interfaces::module_override_interface::ModuleOverride;
+    let c = Arc::new(NestContainer::new(None, ContextOptions {
+        deepHash: true, ..Default::default()
+    }));
+    let def = || ModuleDefinition::dynamic_module(ModuleMetadata::new::<u8>("Original"));
+    let a = def();
+    let b = def();
+    let keys = c.getModuleCompiler();
+    assert_eq!(block_on(keys.compile(&a)).unwrap().token, block_on(keys.compile(&b)).unwrap().token);
+    let overrides = [ModuleOverride {
+        moduleToReplace: b,
+        newModule: ModuleDefinition::static_module(ModuleMetadata::new::<u16>("Replacement")),
+    }];
+    let scanner = crate::scanner::DependenciesScanner::new(c);
+    let found = block_on(scanner.scanForModules(&a, &overrides)).unwrap();
+    assert_eq!(found[0].name(), "Original");
 }

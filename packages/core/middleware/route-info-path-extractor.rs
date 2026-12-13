@@ -7,18 +7,33 @@ use crate::{
     },
 };
 use std::sync::Arc;
+#[derive(Clone)]
 pub struct RouteInfoPathExtractor {
     config: Arc<ApplicationConfig>,
-    factory: RoutePathFactory,
-    servedControllerRoutes: Vec<(String, RouteInfo)>,
+    factory: Arc<RoutePathFactory>,
+    servedControllerRoutes: Arc<[(String, RouteInfo)]>,
     caseSensitive: bool,
 }
 impl RouteInfoPathExtractor {
-    pub fn new(config: Arc<ApplicationConfig>) -> Self {
+    pub(super) fn globalPrefix(&self) -> String {
+        self.config.getGlobalPrefix()
+    }
+    pub fn new(source: Arc<ApplicationConfig>) -> Self {
+        // A configure hook may suspend. Keep prefix, exclusions and versioning
+        // consistent for all registrations built during the same refresh.
+        let config = Arc::new(ApplicationConfig::default());
+        let (prefix, options) = source.global_prefix_config();
+        config.set_global_prefix_config(prefix, options);
+        if let Some((versions, defaults)) = source.getVersioningWithDefault() {
+            match defaults {
+                Some(defaults) => config.enableVersioningWithDefault(versions, defaults),
+                None => config.enableVersioning(versions),
+            }
+        }
         Self {
-            factory: RoutePathFactory::new(config.clone()),
+            factory: Arc::new(RoutePathFactory::new(config.clone())),
             config,
-            servedControllerRoutes: vec![],
+            servedControllerRoutes: Arc::from([]),
             caseSensitive: true,
         }
     }
@@ -31,6 +46,12 @@ impl RouteInfoPathExtractor {
         mut self,
         routes: &[crate::router::interfaces::resolved_route_interface::ResolvedRoute],
     ) -> Self {
+        if self.config.getGlobalPrefix().is_empty()
+            || self.config.getGlobalPrefixOptions().exclude.is_empty()
+        {
+            self.servedControllerRoutes = Arc::from([]);
+            return self;
+        }
         let mapper = super::routes_mapper::RoutesMapper;
         self.servedControllerRoutes = routes
             .iter()
@@ -43,10 +64,93 @@ impl RouteInfoPathExtractor {
             .collect();
         self
     }
+    // The adapter uses "$" to mark exact roots. Native middleware uses
+    // typed RouteInfo entries so it never has to guess whether "$" is literal.
     pub fn extractPathsFrom(&self, route: &RouteInfo) -> Vec<String> {
-        self.extractMountRoutesFrom(route)
+        self.extractMountPathsFrom(route)
             .into_iter()
-            .map(|r| r.path)
+            .map(toMountPath)
+            .collect()
+    }
+    fn extractMountPathsFrom(&self, route: &RouteInfo) -> Vec<String> {
+        if !Self::isAWildcard(&route.path) {
+            return self
+                .extractPathFrom(route)
+                .into_iter()
+                .map(escapeEndOfPath)
+                .collect();
+        }
+        let (prefix, options) = self.config.global_prefix_config();
+        let prefix = prefixPath(&prefix);
+        let versioning = self.config.getVersioningOptions();
+        let uri = versioning.as_ref().is_some_and(|v| v.strategy.is_uri());
+        let version_prefix = self.factory.getVersionPrefix(&RoutePathMetadata {
+            versioningOptions: versioning,
+            ..Default::default()
+        });
+        let versions = if uri {
+            wildcardVersionLimit(route)
+        } else {
+            None
+        };
+        let mut paths = self.extractVersionPathFrom(versions);
+        let mut entries = Vec::new();
+        for version in &paths {
+            let root = format!("{prefix}{version}");
+            if !root.is_empty() {
+                entries.push(format!("{root}$"));
+            }
+            entries.push(format!("{root}{}", leadingSlash(&route.path)));
+        }
+        if uri && versions.is_none() {
+            paths.push(format!("/{version_prefix}:nestUriVersion"));
+        }
+        for excluded in &options.exclude {
+            let path = leadingSlash(&excluded.path);
+            let parent = path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+            let trailing = isExcludedWithTrailingSlash(excluded, parent);
+            for base in std::iter::once(path.as_str()).chain(trailing.then_some(parent)) {
+                for version in &paths {
+                    entries.push(escapeEndOfPath(format!("{version}{base}")));
+                }
+            }
+        }
+        if !prefix.is_empty() && !options.exclude.is_empty() {
+            for (raw, target) in self.servedControllerRoutes.iter() {
+                if Self::coveredMethod(route.method.as_deref(), target.method.as_deref()).is_none()
+                    || !self
+                        .factory
+                        .isExcludedFromGlobalPrefix(raw, target.method.as_deref().unwrap_or("ALL"))
+                {
+                    continue;
+                }
+                for v in self.extractVersionPathFrom(target.version.as_deref()) {
+                    if versions.is_none() || paths.contains(&v) {
+                        entries.push(escapeEndOfPath(format!("{v}{}", toMountablePath(raw))));
+                    }
+                }
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        entries.retain(|entry| seen.insert(entry.clone()));
+        entries
+    }
+    fn extractVersionPathFrom(&self, versions: Option<&[Option<String>]>) -> Vec<String> {
+        let options = self.config.getVersioningOptions().filter(|o| o.strategy.is_uri());
+        if options.is_none() || versions.is_none_or(<[_]>::is_empty) {
+            return vec![String::new()];
+        }
+        let prefix = self.factory.getVersionPrefix(&RoutePathMetadata {
+            versioningOptions: options,
+            ..Default::default()
+        });
+        versions
+            .unwrap()
+            .iter()
+            .map(|v| {
+                v.as_ref()
+                    .map_or_else(String::new, |v| leadingSlash(&format!("{prefix}{v}")))
+            })
             .collect()
     }
     fn extractNonWildcardPathsFrom(&self, route: &RouteInfo) -> Vec<String> {
@@ -82,12 +186,11 @@ impl RouteInfoPathExtractor {
         if !options.strategy.is_uri() {
             return None;
         }
+        let defaults = defaults.as_ref()?;
         let mut result = vec![None];
-        if let Some(defaults) = defaults {
-            for version in defaults {
-                if !result.contains(version) {
-                    result.push(version.clone());
-                }
+        for version in defaults {
+            if !result.contains(version) {
+                result.push(version.clone());
             }
         }
         Some(result)
@@ -100,7 +203,23 @@ impl RouteInfoPathExtractor {
                 format!("/{}", route.path)
             }];
         }
-        self.extractNonWildcardPathsFrom(route)
+        let versions = route
+            .version
+            .clone()
+            .or_else(|| self.getVersionOfUnversionedRoutes());
+        let prefix = if self
+            .factory
+            .isExcludedFromGlobalPrefix(&route.path, route.method.as_deref().unwrap_or("ALL"))
+        {
+            String::new()
+        } else {
+            prefixPath(&self.config.getGlobalPrefix())
+        };
+        let path = leadingSlash(&route.path);
+        self.extractVersionPathFrom(versions.as_deref())
+            .into_iter()
+            .map(|v| format!("{prefix}{v}{path}"))
+            .collect()
     }
     fn isAWildcard(path: &str) -> bool {
         matches!(path, "*" | "(.*)" | "/(.*)")
@@ -116,10 +235,10 @@ impl RouteInfoPathExtractor {
             self.extractWildcardMountRoutesFrom(route)
         } else {
             let mut candidates = vec![route.clone()];
-            candidates.extend(self.extractExcludedRoutesCoveredBy(route, true));
+            candidates.extend(self.extractExcludedRoutesCoveredBy(route));
             self.toServedRoutes(candidates, Self::extractNonWildcardPathsFrom)
         };
-        for additional in self.extractControllerRoutesCoveredBy(route) {
+        for additional in self.coveredControllerRoutes(route, true) {
             if !served.contains(&additional) {
                 served.push(additional);
             }
@@ -134,7 +253,7 @@ impl RouteInfoPathExtractor {
         } else {
             format!("/{prefix}")
         };
-        let versioningOptions = self.config.getVersioning().filter(|v| v.strategy.is_uri());
+        let versioningOptions = self.config.getVersioningOptions().filter(|v| v.strategy.is_uri());
         let usesUriVersioning = versioningOptions.is_some();
         let versions = wildcardVersionLimit(route);
         let versionPrefix = self.factory.getVersionPrefix(&RoutePathMetadata {
@@ -172,7 +291,7 @@ impl RouteInfoPathExtractor {
         if usesUriVersioning && versions.is_none() {
             exclusionPaths.push(format!("/{versionPrefix}:nestUriVersion"));
         }
-        for excluded in self.extractExcludedRoutesCoveredBy(route, true) {
+        for excluded in self.coveredExclusions(route, true) {
             for versionPath in &exclusionPaths {
                 let path = format!("{versionPath}/{}", excluded.path.trim_start_matches('/'));
                 let entry = RouteInfo {
@@ -188,23 +307,25 @@ impl RouteInfoPathExtractor {
     }
     /// Inclusion can use the router's known served routes; never use this to broaden an exclusion.
     pub fn extractControllerRoutesCoveredBy(&self, route: &RouteInfo) -> Vec<RouteInfo> {
+        if Self::isAWildcard(&route.path) {
+            return vec![];
+        }
+        self.coveredControllerRoutes(route, false)
+    }
+    fn coveredControllerRoutes(&self, route: &RouteInfo, served: bool) -> Vec<RouteInfo> {
         use super::utils::CompiledRoute;
-        let mut source = route.clone();
-        source.method = if route.method.is_none() {
-            None
-        } else {
-            Some("ALL".into())
-        };
-        let Ok(compiled) =
-            CompiledRoute::new(source).map(|r| r.withCaseSensitivity(self.caseSensitive))
+        if self.servedControllerRoutes.is_empty() {
+            return vec![];
+        }
+        let wildcard = Self::isAWildcard(&route.path);
+        let outside = self
+            .factory
+            .isExcludedFromGlobalPrefix(&route.path, route.method.as_deref().unwrap_or("ALL"));
+        let Ok(compiled) = CompiledRoute::new(route.clone()).map(|r| r.withCaseSensitivity(false))
         else {
             return vec![];
         };
-        let uri = self
-            .config
-            .getVersioning()
-            .is_some_and(|v| v.strategy.is_uri());
-        let versions = if Self::isAWildcard(&route.path) {
+        let versions = if wildcard {
             wildcardVersionLimit(route).map(<[Option<String>]>::to_vec)
         } else {
             route
@@ -212,42 +333,49 @@ impl RouteInfoPathExtractor {
                 .clone()
                 .or_else(|| self.getVersionOfUnversionedRoutes())
         };
+        let allowed = self.extractVersionPathFrom(versions.as_deref());
         let mut covered = Vec::new();
-        for (raw, target) in &self.servedControllerRoutes {
+        for (raw, target) in self.servedControllerRoutes.iter() {
             let Some(method) =
                 Self::coveredMethod(route.method.as_deref(), target.method.as_deref())
             else {
                 continue;
             };
-            if uri
-                && let Some(versions) = &versions
-                && !target
-                    .version
-                    .as_ref()
-                    .is_some_and(|vs| vs.iter().any(|v| versions.contains(v)))
+            let excluded = self
+                .factory
+                .isExcludedFromGlobalPrefix(raw, target.method.as_deref().unwrap_or("ALL"));
+            if (wildcard && !excluded) || (!wildcard && excluded == outside) {
+                continue;
+            }
+            if !(wildcard && versions.is_none())
+                && !self
+                    .extractVersionPathFrom(target.version.as_deref())
+                    .iter()
+                    .any(|v| allowed.contains(v))
             {
                 continue;
             }
-            if !compiled.coversPathPattern(raw) {
-                continue;
-            }
-            if uri && let Some(versions) = &versions {
-                let allowed = self.extractNonWildcardPathsFrom(&RouteInfo {
-                    path: raw.clone(),
-                    method: Some(method.clone()),
-                    version: Some(versions.clone()),
-                });
-                if !allowed.iter().any(|path| {
-                    path == &target.path
-                        || (!self.caseSensitive && path.eq_ignore_ascii_case(&target.path))
-                }) {
+            if !wildcard {
+                let sample = crate::adapters::HttpRequest::new(&method, raw);
+                if !isMountable(raw) || !compiled.matches(&sample).unwrap_or(false) {
                     continue;
                 }
             }
+            let path = if !served {
+                raw.clone()
+            } else if wildcard && !isMountable(raw) {
+                format!(
+                    "{}{}",
+                    target.path.strip_suffix(raw).unwrap_or(""),
+                    toMountablePath(raw)
+                )
+            } else {
+                target.path.clone()
+            };
             covered.push(RouteInfo {
-                path: target.path.clone(),
+                path,
                 method: Some(method),
-                version: route.version.clone(),
+                version: target.version.clone(),
             });
         }
         covered
@@ -259,9 +387,7 @@ impl RouteInfoPathExtractor {
             Some(b.into())
         } else if isRequestMethodAll(served) || a.eq_ignore_ascii_case(b) {
             Some(a.to_ascii_uppercase())
-        } else if (a.eq_ignore_ascii_case("GET") && b.eq_ignore_ascii_case("HEAD"))
-            || (a.eq_ignore_ascii_case("HEAD") && b.eq_ignore_ascii_case("GET"))
-        {
+        } else if a.eq_ignore_ascii_case("GET") && b.eq_ignore_ascii_case("HEAD") {
             Some("HEAD".into())
         } else {
             None
@@ -286,15 +412,64 @@ impl RouteInfoPathExtractor {
         }
         result
     }
-    fn extractExcludedRoutesCoveredBy(&self, route: &RouteInfo, mount: bool) -> Vec<RouteInfo> {
+    /// Logical routes covered by a mount. Unlike a controller lookup this
+    /// comparison is anchored even for string mounts (path-to-regexp end=true).
+    pub fn extractExcludedRoutesCoveredBy(&self, route: &RouteInfo) -> Vec<RouteInfo> {
+        if Self::isAWildcard(&route.path) {
+            return vec![];
+        }
+        self.coveredExclusions(route, true)
+    }
+    pub(super) fn mountSingle(&self, route: &RouteInfo) -> Vec<RouteInfo> {
+        if Self::isAWildcard(&route.path) {
+            return self.extractMountRoutesFrom(route);
+        }
+        // Standalone native builders have no controller table to expand a
+        // catch-all root from. Preserve method-specific unprefixed endpoints.
+        if route.method.is_none()
+            && route.path == "/"
+            && self.servedControllerRoutes.is_empty()
+            && !self.globalPrefix().is_empty()
+        {
+            let mut candidates = vec![route.clone()];
+            candidates.extend(
+                self.config
+                    .getGlobalPrefixOptions()
+                    .exclude
+                    .into_iter()
+                    .filter(|r| super::utils::isStaticPath(&r.path))
+                    .map(|r| RouteInfo {
+                        path: leadingSlash(&r.path),
+                        method: r.method.or(Some("ALL".into())),
+                        version: route.version.clone(),
+                    }),
+            );
+            return self.toServedRoutes(candidates, Self::extractNonWildcardPathsFrom);
+        }
+        self.toServedRoutes(vec![route.clone()], Self::extractNonWildcardPathsFrom)
+    }
+    fn coveredExclusions(&self, route: &RouteInfo, mount: bool) -> Vec<RouteInfo> {
         use super::utils::{CompiledRoute, isStaticPath};
         use crate::router::utils::isRequestMethodAll;
         let mut source = route.clone();
-        if !mount && source.method.is_none() {
+        if !Self::isAWildcard(&route.path)
+            && self
+                .factory
+                .isExcludedFromGlobalPrefix(&route.path, route.method.as_deref().unwrap_or("ALL"))
+        {
+            return vec![];
+        }
+        if source.method.is_none() {
             source.method = Some("ALL".into());
         }
+        if !mount {
+            source.path = source.path.trim_end_matches('/').to_owned();
+            if source.path.is_empty() {
+                source.path.push('/');
+            }
+        }
         let Ok(compiled) =
-            CompiledRoute::new(source).map(|r| r.withCaseSensitivity(self.caseSensitive))
+            CompiledRoute::new(source).map(|r| r.withCaseSensitivity(!mount && self.caseSensitive))
         else {
             return vec![];
         };
@@ -303,7 +478,8 @@ impl RouteInfoPathExtractor {
         for excluded in self.config.getGlobalPrefixOptions().exclude {
             // Never broaden an exclusion based on a regex overlap or on a dynamic declaration.
             let staticPath = isStaticPath(&excluded.path);
-            if !staticPath && !wildcardMount {
+            let trailing = isExcludedWithTrailingSlash(&excluded, &route.path);
+            if !staticPath && !wildcardMount && !trailing {
                 continue;
             }
             let method = if isRequestMethodAll(excluded.method.as_deref()) {
@@ -319,6 +495,14 @@ impl RouteInfoPathExtractor {
             } else {
                 continue;
             };
+            if trailing {
+                result.push(RouteInfo {
+                    path: format!("{}/", leadingSlash(&route.path).trim_end_matches('/')),
+                    method: method.or(Some("ALL".into())),
+                    version: route.version.clone(),
+                });
+                continue;
+            }
             let covered = if !staticPath {
                 compiled.coversPathPattern(&excluded.path)
             } else {
@@ -327,18 +511,18 @@ impl RouteInfoPathExtractor {
                         .as_deref()
                         .filter(|m| *m != "ALL" && *m != "-1")
                         .unwrap_or("GET"),
-                    format!("/{}", excluded.path.trim_matches('/')),
+                    if mount {
+                        leadingSlash(&excluded.path)
+                    } else {
+                        format!("/{}", excluded.path.trim_matches('/'))
+                    },
                 );
-                if mount {
-                    compiled.matches(&request).unwrap_or(false)
-                } else {
-                    compiled.matchesSecurityExclusion(&request.path, &request.method, None)
-                }
+                compiled.matches(&request).unwrap_or(false)
             };
             if covered {
                 // A concrete route here must remain exact even when the original mount was a subtree.
                 result.push(RouteInfo {
-                    path: excluded.path,
+                    path: leadingSlash(&excluded.path),
                     method: method.or(Some("ALL".into())),
                     version: route.version.clone(),
                 });
@@ -349,12 +533,12 @@ impl RouteInfoPathExtractor {
     pub fn extractExclusionsFrom(&self, route: &RouteInfo) -> Vec<RouteInfo> {
         let mut candidates = vec![route.clone()];
         if !Self::isAWildcard(&route.path) {
-            candidates.extend(self.extractExcludedRoutesCoveredBy(route, false));
+            candidates.extend(self.coveredExclusions(route, false));
         }
         self.toServedRoutes(candidates, Self::extractPathFrom)
     }
     pub fn getVersioningOptions(&self) -> Option<VersioningOptions> {
-        self.config.getVersioning()
+        self.config.getVersioningOptions()
     }
 }
 
@@ -363,4 +547,68 @@ fn wildcardVersionLimit(route: &RouteInfo) -> Option<&[Option<String>]> {
         .version
         .as_deref()
         .filter(|versions| !versions.is_empty() && versions.iter().all(Option::is_some))
+}
+
+fn leadingSlash(path: &str) -> String {
+    if path.is_empty() || path.starts_with('/') || path.starts_with("{/") {
+        path.to_owned()
+    } else {
+        format!("/{path}")
+    }
+}
+fn prefixPath(prefix: &str) -> String {
+    let mut path = leadingSlash(prefix);
+    if path.ends_with('/') {
+        path.pop();
+    }
+    path
+}
+fn isExcludedWithTrailingSlash(
+    rule: &crate::application_config::ExcludeRouteMetadata,
+    path: &str,
+) -> bool {
+    let path = prefixPath(path);
+    if path.is_empty() {
+        return false;
+    }
+    let Ok(pattern) = crate::router::route_conflict_detector::RoutePattern::compile(&rule.path)
+    else {
+        return false;
+    };
+    let matches = |s: &str| {
+        pattern
+            .matchesExclusion(s, false, true, None)
+            .unwrap_or(false)
+    };
+    matches(&format!("{path}/")) && !matches(&path)
+}
+fn escapeEndOfPath(mut path: String) -> String {
+    if path.ends_with('$') {
+        path.push('/');
+    }
+    path
+}
+fn toMountPath(mut path: String) -> String {
+    if path.len() > 1
+        && path.ends_with('/')
+        && crate::router::legacy_route_converter::LegacyRouteConverter::tryConvert(&path, false)
+            .ends_with("}/")
+    {
+        path.pop();
+    }
+    path
+}
+pub(crate) fn isMountable(path: &str) -> bool {
+    crate::router::route_conflict_detector::RoutePattern::compileMiddleware(path).is_ok()
+}
+pub(crate) fn toMountablePath(path: &str) -> String {
+    if isMountable(path) {
+        return path.to_owned();
+    }
+    let root = path
+        .split('/')
+        .take_while(|s| super::utils::isStaticPath(s))
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("{root}{{/*path}}")
 }

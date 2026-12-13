@@ -127,6 +127,11 @@ impl NativePipe for StandardSchemaValidationPipe {
 native_pipe!(StandardSchemaValidationPipe);
 
 fn sanitized(value: Instance) -> Instance {
+    if let Some(form) = value.downcast_ref::<crate::utils::close_array_gaps::FormValue>() {
+        let mut input = form.toHttpValue();
+        stripHttpProtoKeys(&mut input);
+        return Arc::new(input);
+    }
     if let Some(mut json) = value.downcast_ref::<serde_json::Value>().cloned() {
         stripProtoKeys(&mut json);
         Arc::new(json)

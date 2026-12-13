@@ -12,9 +12,30 @@ use std::{
 pub type HttpBodyDecoder =
     Arc<dyn Fn(&HttpRequest, &[u8]) -> Result<HttpValue, HttpError> + Send + Sync>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyParserType { Json, Text, Raw, UrlEncoded }
+impl BodyParserType {
+    pub(crate) fn mediaType(self) -> &'static str {
+        match self {
+            Self::Json => "application/json",
+            Self::Text => "text/plain",
+            Self::Raw => "application/octet-stream",
+            Self::UrlEncoded => "application/x-www-form-urlencoded",
+        }
+    }
+}
+#[derive(Clone, Copy)]
+pub(crate) struct ParserMount {
+    pub kind: BodyParserType,
+    pub limit: Option<usize>,
+    pub boundary: usize,
+}
+#[derive(Clone, Copy)]
+pub(crate) struct ParserBoundary(pub usize);
 #[derive(Clone, Default)]
 pub(crate) struct BodyParserSnapshot {
     pub options: HttpBodyParserOptions,
+    pub mounts: BTreeMap<String, ParserMount>,
     decoders: BTreeMap<String, HttpBodyDecoder>,
     pub multipart: Option<super::MultipartOptions>,
     pub uploadStorage: Option<super::UploadStorageSelector>,
@@ -87,6 +108,12 @@ impl BodyParserRegistry {
             value.validate()?;
         }
         self.0.write().unwrap().compression = options;
+        Ok(())
+    }
+    pub fn mount(&self, media: &str, mount: ParserMount) -> Result<(), String> {
+        let key = normalize(media)?;
+        // The first matching middleware consumes the body.
+        self.0.write().unwrap().mounts.entry(key).or_insert(mount);
         Ok(())
     }
     pub fn register(&self, media_type: &str, decoder: HttpBodyDecoder) -> Result<(), String> {

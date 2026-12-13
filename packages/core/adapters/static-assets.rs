@@ -16,6 +16,11 @@ use std::{
 };
 
 #[derive(Clone, Debug)]
+pub struct StaticAssetsMount {
+    pub root: PathBuf,
+    pub options: StaticAssetsOptions,
+}
+#[derive(Clone, Debug)]
 pub struct StaticAssetsOptions {
     pub mountPath: String,
     pub indexFile: Option<String>,
@@ -214,6 +219,8 @@ impl Validators {
     }
 }
 struct Asset {
+    path: PathBuf,
+    size: u64,
     mime: String,
     file: Option<File>,
     length: u64,
@@ -462,11 +469,13 @@ fn load(
     }
     let validators = Validators::new(&metadata);
     let size = metadata.len();
-    let mime = mime_guess::from_path(path)
+    let mime = mime_guess::from_path(&path)
         .first_or_octet_stream()
         .to_string();
     if let Some(status) = validators.precondition(request) {
         return Ok(AssetResult::Found(Asset {
+            path,
+            size,
             mime,
             file: None,
             length: 0,
@@ -507,6 +516,8 @@ fn load(
             .map_err(|_| "static asset seek failed")?;
     }
     Ok(AssetResult::Found(Asset {
+        path,
+        size,
         mime,
         file: (request.method != "HEAD" && length > 0).then_some(file),
         length,
@@ -583,6 +594,7 @@ async fn send(
     asset: Asset,
     head: bool,
     options: &StaticAssetsOptions,
+    set_headers: Option<&StaticHeaders>,
 ) -> Result<(), HttpError> {
     let header = |name: &str, value: &str| {
         adapter
@@ -608,6 +620,9 @@ async fn send(
     header("accept-ranges", "bytes")?;
     if let Some((start, end, size)) = asset.range {
         header("content-range", &format!("bytes {start}-{end}/{size}"))?;
+    }
+    if let Some(callback) = set_headers {
+        callback(adapter, response, &asset.path, asset.size).map_err(HttpError::Unknown)?;
     }
     if asset.status == 304 || asset.status == 412 {
         return adapter
@@ -655,6 +670,21 @@ async fn send(
         .await
         .map_err(HttpError::Unknown)
 }
+pub type StaticHeaders = Arc<dyn Fn(&dyn AbstractHttpAdapter, &ResponseRef, &Path, u64)
+    -> Result<(), String> + Send + Sync>;
+
+pub fn middlewareWithHeaders(
+    root: &Path,
+    options: StaticAssetsOptions,
+    indexes: Option<Vec<String>>,
+    adapter: Arc<dyn AbstractHttpAdapter>,
+    headers: Option<StaticHeaders>,
+) -> Result<Middleware, String> {
+    let mut mounted = mount(root, options, indexes, adapter)?;
+    mounted.headers = headers;
+    Ok(mounted.middleware())
+}
+
 pub(crate) fn middleware(
     root: &Path,
     options: StaticAssetsOptions,
@@ -675,6 +705,7 @@ pub(crate) fn middleware_with_fallback(
 
 #[derive(Clone)]
 struct StaticMount {
+    headers: Option<StaticHeaders>,
     root: Arc<PathBuf>,
     options: Arc<StaticAssetsOptions>,
     indexes: Arc<[String]>,
@@ -721,6 +752,7 @@ fn mount(
         return Err("invalid static cache-control".into());
     }
     Ok(StaticMount {
+        headers: None,
         root: Arc::new(root),
         options: Arc::new(options),
         indexes: Arc::from(indexes),
@@ -794,7 +826,7 @@ impl StaticMount {
                 Err(HttpError::new(416, "Range not satisfiable"))
             }
             AssetResult::Found(asset) => {
-                send(self.adapter.as_ref(), &response, asset, head, &self.options).await?;
+                send(self.adapter.as_ref(), &response, asset, head, &self.options, self.headers.as_ref()).await?;
                 Ok(true)
             }
         }

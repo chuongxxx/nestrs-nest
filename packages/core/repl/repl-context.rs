@@ -14,8 +14,8 @@ use crate::{
 use std::{collections::BTreeMap, sync::Arc};
 #[derive(Clone, Default)]
 pub struct ModuleDebugEntry {
-    pub controllers: BTreeMap<String, InjectionToken>,
-    pub providers: BTreeMap<String, InjectionToken>,
+    pub controllers: indexmap::IndexMap<String, InjectionToken>,
+    pub providers: indexmap::IndexMap<String, InjectionToken>,
 }
 #[derive(Clone)]
 pub enum ScopeEntry {
@@ -27,7 +27,7 @@ pub type ReplScope = BTreeMap<String, ScopeEntry>;
 pub struct ReplContext {
     pub app: NestApplicationContext,
     pub logger: ReplLogger,
-    pub debugRegistry: BTreeMap<String, ModuleDebugEntry>,
+    pub debugRegistry: indexmap::IndexMap<String, ModuleDebugEntry>,
     pub globalScope: ReplScope,
     pub nativeFunctions: BTreeMap<String, Arc<dyn ReplFunction>>,
     /// Optional retained request contexts owned by the interactive session.
@@ -41,7 +41,7 @@ impl ReplContext {
         let mut context = Self {
             app,
             logger: Default::default(),
-            debugRegistry: BTreeMap::new(),
+            debugRegistry: indexmap::IndexMap::new(),
             globalScope: BTreeMap::new(),
             nativeFunctions: BTreeMap::new(),
             contexts: BTreeMap::new(),
@@ -70,12 +70,9 @@ impl ReplContext {
             let collect = |wrappers: crate::injector::module::WrapperCollection| {
                 wrappers
                     .into_iter()
-                    .filter(|(token, wrapper)| {
-                        !wrapper.isDetached()
-                            && token != module.metatype()
-                            && !matches!(wrapper.name.as_str(), "ApplicationConfig" | "ModuleRef")
-                    })
+                    .filter(|(token, wrapper)| !wrapper.isDetached() && token != module.metatype())
                     .map(|(token, wrapper)| (Self::stringifyToken(&token, &wrapper.name), token))
+                    .filter(|(name, _)| !matches!(name.as_str(), "ApplicationConfig" | "ModuleRef"))
                     .collect()
             };
             entries.push((
@@ -87,7 +84,6 @@ impl ReplContext {
                 },
             ));
         }
-        entries.sort_by(|a, b| a.1.cmp(&b.1));
         entries
     }
     fn initializeContext(&mut self) {
@@ -123,18 +119,18 @@ impl ReplContext {
         } else {
             module.providers()
         };
-        let mut entries = BTreeMap::new();
+        let mut entries = indexmap::IndexMap::new();
         for (token, wrapper) in wrappers {
             let name = Self::stringifyToken(&token, &wrapper.name);
-            if &token == module.metatype()
-                || matches!(wrapper.name.as_str(), "ApplicationConfig" | "ModuleRef")
-            {
+            if wrapper.isDetached() || &token == module.metatype() || name == "ApplicationConfig" {
                 continue;
             }
             self.globalScope
                 .entry(name.clone())
                 .or_insert_with(|| ScopeEntry::Token(token.clone()));
-            entries.insert(name, token);
+            if name != "ModuleRef" {
+                entries.insert(name, token);
+            }
         }
         let entry = self.debugRegistry.entry(key.into()).or_default();
         if controllers {
@@ -315,4 +311,24 @@ impl ReplContext {
             .action(self, args)
             .await
     }
+}
+
+#[cfg(test)]
+#[test]
+fn repl_tokens_and_writer_preserve_type_symbol_and_unicode() {
+    assert_eq!(
+        ReplContext::stringifyToken(&InjectionToken::named("guest"), "ignored"),
+        "\"guest\""
+    );
+    assert_eq!(
+        ReplContext::stringifyToken(&InjectionToken::of::<()>(), "Orders"),
+        "Orders"
+    );
+    assert_eq!(
+        ReplContext::stringifyToken(&InjectionToken::Symbol(7), "ignored"),
+        "Symbol(7)"
+    );
+    let mut bytes = Vec::new();
+    ReplContext::writeTo(&mut bytes, "đơn hàng\n").unwrap();
+    assert_eq!(bytes, "đơn hàng\n".as_bytes());
 }

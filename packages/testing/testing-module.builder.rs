@@ -34,6 +34,37 @@ impl TestingModuleBuilder {
             options: NestFactoryOptions::default(),
             overrides: BootstrapOverrides::default(),
         }
+        .setLoggerService(std::sync::Arc::new(crate::TestingLogger::default()))
+    }
+    pub fn withModuleIdGeneratorAlgorithm(
+        mut self,
+        algorithm: crate::ModuleIdGeneratorAlgorithm,
+    ) -> Self {
+        self.options.context.deepHash =
+            matches!(algorithm, crate::ModuleIdGeneratorAlgorithm::DeepHash);
+        self
+    }
+    pub fn instrument(
+        mut self,
+        decorator: nest_core::injector::container::InstanceDecorator,
+    ) -> Self {
+        self.options.context.instanceDecorator = Some(decorator);
+        self
+    }
+    pub fn setLoggerService(self, service: std::sync::Arc<dyn nest_common::LoggerService>) -> Self {
+        self.setLogger(Some(std::sync::Arc::new(move |line| {
+            let (level, message) = if let Some(warn) = line.strip_prefix("[WARN] ") {
+                (nest_common::LogLevel::Warn, warn)
+            } else {
+                (nest_common::LogLevel::Log, line)
+            };
+            service.write(nest_common::LogEntry {
+                level,
+                message: message.into(),
+                context: Some("Testing".into()),
+                stack: None,
+            });
+        })))
     }
     pub fn setLogger(mut self, sink: Option<LogSink>) -> Self {
         self.options.context.logger.sink = sink;
@@ -133,6 +164,22 @@ pub struct OverrideModule {
 }
 impl OverrideModule {
     pub fn useModule(mut self, replacement: IEntryNestModule) -> TestingModuleBuilder {
+        // Replacing an existing Map key leaves its insertion position unchanged.
+        for entry in &mut self.builder.options.overrides {
+            let same = match (&entry.moduleToReplace, &self.module) {
+                (IEntryNestModule::Static(a), IEntryNestModule::Static(b)) => {
+                    a.module.registration.token == b.module.registration.token
+                }
+                (IEntryNestModule::Dynamic(a), IEntryNestModule::Dynamic(b)) => {
+                    std::sync::Arc::ptr_eq(a, b)
+                }
+                _ => false,
+            };
+            if same {
+                entry.newModule = replacement;
+                return self.builder;
+            }
+        }
         self.builder.options.overrides.push(ModuleOverride {
             moduleToReplace: self.module,
             newModule: replacement,

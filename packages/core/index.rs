@@ -67,6 +67,7 @@ pub mod nest_factory;
 
 pub use nest_application_context::NestApplicationContext;
 pub use nest_factory::{NestFactory, NestFactoryOptions};
+pub use injector::opaque_key_factory::deep_hashed_module_opaque_key_factory::OpaqueValue;
 
 #[path = "discovery/index.rs"]
 pub mod discovery;
@@ -86,7 +87,7 @@ pub mod middleware;
 #[path = "nest-application.rs"]
 pub mod nest_application;
 
-pub use nest_application::NestApplication;
+pub use nest_application::{NestApplication, NativeModuleLoaders, NativeMicroservicesModule, OptionalModuleLoader};
 
 pub mod security {
     #[path = "cors.rs"]
@@ -108,18 +109,19 @@ pub use repl::repl::repl;
 pub use repl::{ReplOptions, ReplServer};
 
 pub use adapters::{
-    AbstractHttpAdapter, CompressionOptions, ConnectionClosedHook, ConnectionCompletion,
+    AbstractHttpAdapter, HttpAdapter, HttpAdapterBinding, CompressionOptions, ConnectionClosedHook, ConnectionCompletion,
     ConnectionOutcome, DecompressionOptions, DeferredHttpBody, DeferredState, HttpBodyDecoder,
     HttpBodyParserOptions, HttpBoundAddress, HttpDispatch, HttpDispatchFuture, HttpListenFuture,
     HttpListenTarget, HttpListenerInfo, HttpRouteMatchingOptions, HttpRouterHooks,
     HttpSecurityRouteMatchingOptions, HttpServerOptions, HttpWireHooks, HyperHttpAdapter,
     MultipartOptions, RequestCancellation, RequestExtensions, RequestHook, RequestLifetime,
     RequestSession, ResponseBodyCompletion, ResponseBodyFinishedHook, ResponseBodyOutcome,
-    ResponsePreparedHook, RouteTriggeredHook, StaticAssetsFallbackOptions, StaticAssetsOptions,
+    ResponsePreparedHook, RouteTriggeredHook, StaticAssetsFallbackOptions, StaticAssetsMount, StaticAssetsOptions,
     TransformIndexHtml,
 };
 pub use application_config::{
     ApplicationConfig, CustomVersionExtractor, ExcludeRouteMetadata, GlobalPrefixOptions,
+    ViewDirectories, ViewEngine,
     RouteConflictPolicy, RouteConflictPolicyLevel, RouteResolutionStrategy, VersioningOptions,
     VersioningType,
 };
@@ -146,13 +148,13 @@ pub use inspector::partial_graph_host::PartialGraphHost;
 pub use inspector::{GraphInspector, SerializedGraph, SerializedGraphStatus};
 pub use interceptors::interceptors_consumer::{NativeResultStream, NativeValueStream};
 pub use interfaces::native_transport_interface::{
-    ConnectedTransport, HybridApplicationOptions, NativeMicroservice, NativeTransport,
-    NativeWebSocketAdapter, TransportState,
+    ConnectedMicroservice, ConnectedTransport, HybridApplicationOptions, NativeMicroservice, NativeTransport,
+    NativeWebSocketAdapter, CommonWebSocketAdapter, TransportState,
 };
-pub use middleware::{MiddlewareBuilder, NestMiddleware, NestModule};
+pub use middleware::{controller, AsyncNestModule, MiddlewareBuilder, NestMiddleware, NestModule};
 pub use nest_factory::IEntryNestModule;
 pub use router::interfaces::exceptions_filter_interface::{
-    ExceptionFilterMetadata, ExceptionFilterSelector, SelectedExceptionFilter,
+    ExceptionFilterMetadata, ExceptionFilterSelector, ExceptionsFilter, SelectedExceptionFilter,
 };
 pub use router::interfaces::resolved_route_interface::{HostCaptures, HostMatcher};
 pub use router::sse_stream::{

@@ -21,9 +21,9 @@ pub struct HostComponentInfo {
 type ParentResolver = Arc<dyn Fn(&HostComponentInfo) -> ContextId + Send + Sync>;
 type SlotKey = (u64, Option<String>);
 pub(crate) struct ContextInner {
-    slots: Mutex<HashMap<SlotKey, InstanceHost>>,
+    slots: Mutex<indexmap::IndexMap<SlotKey, InstanceHost>>,
     payload: RwLock<Option<Instance>>,
-    getParent: RwLock<Option<ParentResolver>>,
+    getParent: RwLock<Option<(ParentResolver, bool)>>,
 }
 #[derive(Clone)]
 pub struct ContextId {
@@ -64,7 +64,7 @@ impl ContextId {
         Self {
             id,
             inner: Arc::new(ContextInner {
-                slots: Mutex::new(HashMap::new()),
+                slots: Mutex::new(indexmap::IndexMap::new()),
                 payload: RwLock::new(None),
                 getParent: RwLock::new(None),
             }),
@@ -78,12 +78,18 @@ impl ContextId {
         drop(old);
     }
     pub fn set_parent_resolver(&self, resolver: Option<ParentResolver>) {
-        let old = std::mem::replace(&mut *self.inner.getParent.write().unwrap(), resolver);
+        // Existing native tenant resolvers assume they only receive durable hosts.
+        let old = std::mem::replace(&mut *self.inner.getParent.write().unwrap(),
+            resolver.map(|resolve| (resolve, false)));
+        drop(old);
+    }
+    pub(crate) fn set_strategy_resolver(&self, resolve: ParentResolver) {
+        let old = self.inner.getParent.write().unwrap().replace((resolve, true));
         drop(old);
     }
     pub fn getParent(&self, info: &HostComponentInfo) -> Option<Self> {
-        let resolver = self.inner.getParent.read().unwrap().clone();
-        resolver.map(|resolver| resolver(info))
+        let (resolve, all_hosts) = self.inner.getParent.read().unwrap().clone()?;
+        (all_hosts || info.isTreeDurable).then(|| resolve(info))
     }
 }
 impl Default for ContextId {
@@ -217,6 +223,10 @@ type DeferredFactory =
 pub struct DependencySpec {
     pub token: InjectionToken,
     pub optional: bool,
+    /// Distinguish an explicit Inject attribute from type inference even
+    /// when both resolve to the same token.
+    pub(crate) self_declared: bool,
+    pub(crate) property_symbol: Option<u64>,
     pub(crate) deferred: Option<DeferredFactory>,
 }
 impl DependencySpec {
@@ -224,6 +234,8 @@ impl DependencySpec {
         Self {
             token,
             optional: false,
+            self_declared: false,
+            property_symbol: None,
             deferred: None,
         }
     }
@@ -231,6 +243,8 @@ impl DependencySpec {
         Self {
             token,
             optional: true,
+            self_declared: false,
+            property_symbol: None,
             deferred: None,
         }
     }
@@ -238,6 +252,8 @@ impl DependencySpec {
         Self {
             token,
             optional: false,
+            self_declared: false,
+            property_symbol: None,
             deferred: Some(Arc::new(|target, host| {
                 Arc::new(ForwardRef::<T> {
                     target,
@@ -251,6 +267,15 @@ impl DependencySpec {
         let mut spec = Self::forwardRef::<T>(token);
         spec.optional = true;
         spec
+    }
+    /// The key string is a diagnostic label when the field is symbol-keyed.
+    pub fn withPropertySymbol(mut self, symbol: u64) -> Self {
+        self.property_symbol = Some(symbol);
+        self
+    }
+    pub fn selfDeclared(mut self) -> Self {
+        self.self_declared = true;
+        self
     }
     pub fn isForwardRef(&self) -> bool {
         self.deferred.is_some()
@@ -269,6 +294,32 @@ pub struct NativeConstructor {
     pub factory: ProviderFactory,
 }
 impl NativeConstructor {
+    /// A composed child owns an Arc to the constructed parent. Keep the
+    /// original injection tokens and optional flags, including property setters.
+    pub fn inherited<P, C>(mut self) -> Self
+    where
+        P: Send + Sync + 'static,
+        C: From<Arc<P>> + AsRef<Arc<P>> + Send + Sync + 'static,
+    {
+        let construct = self.factory;
+        self.factory = Arc::new(move |args| {
+            let pending = construct(args);
+            Box::pin(async move {
+                let parent = pending.await?.downcast::<P>()
+                    .map_err(|_| "inherited constructor returned the wrong type".to_owned())?;
+                Ok(Arc::new(C::from(parent)) as Instance)
+            })
+        });
+        for property in &mut self.properties {
+            let setter = property.setter.clone();
+            property.setter = Arc::new(move |target, value| {
+                let child = target.downcast_ref::<C>().ok_or("invalid constructor target")?;
+                let parent: Arc<P> = child.as_ref().clone();
+                setter(&(parent as Instance), value)
+            });
+        }
+        self
+    }
     pub fn sync<F>(dependencies: Vec<DependencySpec>, factory: F) -> Self
     where
         F: Fn(Vec<Option<Instance>>) -> Result<Instance, String> + Send + Sync + 'static,
@@ -377,6 +428,7 @@ impl ProviderOverride {
 }
 #[derive(Clone)]
 pub struct PropertyMetadata {
+    pub symbol: Option<u64>,
     pub key: String,
     pub wrapper: Arc<InstanceWrapper>,
 }
@@ -403,7 +455,7 @@ static GRAPH_MUTATION: Mutex<()> = Mutex::new(());
 #[derive(Clone, Default)]
 struct InstanceMetadataStore {
     dependencies: Vec<Option<DependencyRef>>,
-    properties: Vec<(String, DependencyRef)>,
+    properties: Vec<((Option<u64>, String), DependencyRef)>,
     enhancers: Vec<DependencyRef>,
 }
 #[derive(Clone)]
@@ -432,9 +484,11 @@ pub struct InstanceWrapper {
     hostName: String,
     id: String,
     identity: u64,
+    reported_request: AtomicBool,
+    reported_durable: AtomicBool,
     config: RwLock<Configuration>,
     enhancer_subtype: RwLock<Option<crate::constants::EnhancerSubtype>>,
-    staticSlots: Mutex<HashMap<Option<String>, InstanceHost>>,
+    staticSlots: Mutex<indexmap::IndexMap<Option<String>, InstanceHost>>,
     contexts: Mutex<HashMap<usize, Weak<ContextInner>>>,
     metadata: RwLock<InstanceMetadataStore>,
     parents: Mutex<HashMap<u64, Weak<InstanceWrapper>>>,
@@ -456,7 +510,7 @@ impl InstanceWrapper {
         graph_binding: Option<Arc<ModuleGraphBinding>>,
     ) -> Arc<Self> {
         let id = metadata.id.clone().unwrap_or_else(|| {
-            Self::generateUuid(&metadata.name, &metadata.hostName, &metadata.token)
+            Self::generateUuid(&metadata.name, &metadata.hostName)
         });
         let identity = WRAPPER_SEQUENCE
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
@@ -466,7 +520,7 @@ impl InstanceWrapper {
         {
             crate::helpers::class_ref_registry::registerClassRef(*type_id, *type_id);
         }
-        let staticSlots = HashMap::from([(None, host(metadata.instance))]);
+        let staticSlots = indexmap::IndexMap::from([(None, host(metadata.instance))]);
         Arc::new(Self {
             graph_binding,
             name: metadata.name,
@@ -474,6 +528,8 @@ impl InstanceWrapper {
             hostName: metadata.hostName,
             id,
             identity,
+            reported_request: AtomicBool::new(false),
+            reported_durable: AtomicBool::new(false),
             config: RwLock::new(Configuration {
                 scope: metadata.scope,
                 durable: metadata.durable,
@@ -816,14 +872,14 @@ impl InstanceWrapper {
     fn remove_slot(&self, context: &ContextId, inquirer: Option<&str>) {
         let key = inquirer.map(str::to_owned);
         let old = if *context == *STATIC_CONTEXT {
-            self.staticSlots.lock().unwrap().remove(&key)
+            self.staticSlots.lock().unwrap().shift_remove(&key)
         } else {
             context
                 .inner
                 .slots
                 .lock()
                 .unwrap()
-                .remove(&(self.identity, key))
+                .shift_remove(&(self.identity, key))
         };
         drop(old);
     }
@@ -858,7 +914,7 @@ impl InstanceWrapper {
         expected: &InstanceHost,
     ) {
         fn remove<K: std::hash::Hash + Eq>(
-            slots: &mut HashMap<K, InstanceHost>,
+            slots: &mut indexmap::IndexMap<K, InstanceHost>,
             key: K,
             expected: &InstanceHost,
         ) -> Option<InstanceHost> {
@@ -866,7 +922,7 @@ impl InstanceWrapper {
                 .get(&key)
                 .is_some_and(|current| Arc::ptr_eq(current, expected))
             {
-                slots.remove(&key)
+                slots.shift_remove(&key)
             } else {
                 None
             }
@@ -888,6 +944,28 @@ impl InstanceWrapper {
         contextId: &ContextId,
         inquirerId: Option<&str>,
     ) -> InstanceHost {
+        // Observing a removed static slot must not resurrect it. Only a load
+        // may install a new pending generation for retry.
+        if *contextId == *STATIC_CONTEXT
+            && !(self.isTransient() && inquirerId.is_some_and(|id| !id.is_empty()))
+        {
+            return self.lookup(contextId, None).unwrap_or_else(|| host(InstancePerContext {
+                isResolved: true,
+                ..Default::default()
+            }));
+        }
+        if self.isTransient() && let Some(id) = inquirerId.filter(|id| !id.is_empty()) {
+            return self.getInstanceByInquirerId(contextId, id);
+        }
+        if let Some(instance) = self.lookup(contextId, None) {
+            return instance;
+        }
+        if self.isDependencyTreeStatic() {
+            return self.getInstanceByContextId(&STATIC_CONTEXT, None);
+        }
+        self.insert_if_absent(contextId, None, self.make_unresolved_host())
+    }
+    pub(crate) fn host_for_load(&self, contextId: &ContextId, inquirerId: Option<&str>) -> InstanceHost {
         if self.isTransient()
             && let Some(inquirerId) = inquirerId.filter(|id| !id.is_empty())
         {
@@ -900,7 +978,7 @@ impl InstanceWrapper {
             return self.insert_if_absent(contextId, None, self.make_unresolved_host());
         }
         if self.isDependencyTreeStatic() {
-            return self.getInstanceByContextId(&STATIC_CONTEXT, None);
+            return self.host_for_load(&STATIC_CONTEXT, None);
         }
         self.insert_if_absent(contextId, None, self.make_unresolved_host())
     }
@@ -942,18 +1020,19 @@ impl InstanceWrapper {
         self.remove_slot(contextId, Some(inquirerId));
     }
     pub fn getExistingInstancesByContextId(&self, contextId: &ContextId) -> Vec<InstanceHost> {
+        // Nest visits the ordinary slot first, then live consumers in
+        // registration order. Never create a host during inspection.
         if *contextId == *STATIC_CONTEXT {
-            self.staticSlots.lock().unwrap().values().cloned().collect()
+            let slots = self.staticSlots.lock().unwrap();
+            slots.get(&None).into_iter()
+                .chain(slots.iter().filter_map(|(key, host)| key.as_ref().map(|_| host)))
+                .cloned().collect()
         } else {
-            contextId
-                .inner
-                .slots
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|((identity, _), _)| *identity == self.identity)
-                .map(|(_, value)| value.clone())
-                .collect()
+            let slots = contextId.inner.slots.lock().unwrap();
+            slots.get(&(self.identity, None)).into_iter()
+                .chain(slots.iter().filter_map(|((id, key), host)|
+                    (*id == self.identity && key.is_some()).then_some(host)))
+                .cloned().collect()
         }
     }
     // Caller holds GRAPH_MUTATION; keep upgraded weak back edges alive until
@@ -1080,13 +1159,13 @@ impl InstanceWrapper {
             .as_ref()?
             .upgrade()
     }
-    pub(crate) fn property_metadata_at(&self, key: &str) -> Option<Arc<Self>> {
+    pub(crate) fn property_metadata_at(&self, key: &str, symbol: Option<u64>) -> Option<Arc<Self>> {
         self.metadata
             .read()
             .unwrap()
             .properties
             .iter()
-            .find(|(name, _)| name == key)?
+            .find(|((id, name), _)| *id == symbol && (symbol.is_some() || name == key))?
             .1
             .upgrade()
     }
@@ -1116,15 +1195,17 @@ impl InstanceWrapper {
             return Err("cannot link a detached wrapper".into());
         }
         self.connect_config_dependency(&wrapper)?;
-        self.recordPropertiesMetadata(key, wrapper);
+        self.recordPropertiesMetadata(key, None, wrapper);
         Ok(())
     }
     pub(crate) fn recordPropertiesMetadata(
         self: &Arc<Self>,
         key: impl Into<String>,
+        symbol: Option<u64>,
         wrapper: Arc<Self>,
     ) {
         let key = key.into();
+        let matches_key = |(id, label): &(Option<u64>, String)| *id == symbol && (id.is_some() || *label == key);
         let mut retained = Vec::new();
         let graph = GRAPH_MUTATION.lock().unwrap();
         if self.isDetached() {
@@ -1136,20 +1217,20 @@ impl InstanceWrapper {
             .unwrap()
             .properties
             .iter()
-            .any(|(existing, entry)| *existing == key && entry.points_to(&wrapper))
+            .any(|(existing, entry)| matches_key(existing) && entry.points_to(&wrapper))
         {
             return;
         }
         let edge = self.dependency_ref(&wrapper, &mut retained);
         let previous = {
             let mut metadata = self.metadata.write().unwrap();
-            if let Some((_, old)) = metadata.properties.iter_mut().find(|(k, _)| *k == key) {
+            if let Some((_, old)) = metadata.properties.iter_mut().find(|(k, _)| matches_key(k)) {
                 if old.points_to(&wrapper) {
                     return;
                 }
                 Some(std::mem::replace(old, edge))
             } else {
-                metadata.properties.push((key, edge));
+                metadata.properties.push(((symbol, key), edge));
                 None
             }
         };
@@ -1162,14 +1243,14 @@ impl InstanceWrapper {
         drop(old_wrapper);
         drop(previous);
     }
-    pub(crate) fn removePropertiesMetadata(&self, key: &str) {
+    pub(crate) fn removePropertiesMetadata(&self, key: &str, symbol: Option<u64>) {
         let graph = GRAPH_MUTATION.lock().unwrap();
         let old = {
             let mut metadata = self.metadata.write().unwrap();
             metadata
                 .properties
                 .iter()
-                .position(|(k, _)| k == key)
+                .position(|((id, name), _)| *id == symbol && (id.is_some() || name == key))
                 .map(|index| metadata.properties.remove(index).1)
         };
         let previous = old.as_ref().and_then(DependencyRef::upgrade);
@@ -1186,8 +1267,9 @@ impl InstanceWrapper {
             .unwrap()
             .properties
             .iter()
-            .filter_map(|(key, w)| {
+            .filter_map(|((symbol, key), w)| {
                 Some(PropertyMetadata {
+                    symbol: *symbol,
                     key: key.clone(),
                     wrapper: w.upgrade()?,
                 })
@@ -1595,7 +1677,7 @@ impl InstanceWrapper {
                 .filter(|(id, _)| *id == self.identity)
                 .cloned()
                 .collect::<Vec<_>>();
-            retired.extend(keys.into_iter().filter_map(|key| slots.remove(&key)));
+            retired.extend(keys.into_iter().filter_map(|key| slots.shift_remove(&key)));
         }
         for host in &retired {
             let signal = host.lock().unwrap().settlementSignal.clone();
@@ -1651,7 +1733,7 @@ impl InstanceWrapper {
                     .cloned()
                     .collect::<Vec<_>>();
                 keys.into_iter()
-                    .filter_map(|k| slots.remove(&k))
+                    .filter_map(|k| slots.shift_remove(&k))
                     .collect::<Vec<_>>()
             };
             drop(removed);
@@ -1673,7 +1755,7 @@ impl InstanceWrapper {
                         .cloned()
                         .collect::<Vec<_>>();
                     keys.into_iter()
-                        .filter_map(|k| slots.remove(&k))
+                        .filter_map(|k| slots.shift_remove(&k))
                         .collect::<Vec<_>>()
                 };
                 drop(removed);
@@ -1682,22 +1764,24 @@ impl InstanceWrapper {
         }
     }
     fn printIntrospectedAsRequestScoped(&self) {
-        if self.name != "REQUEST" && super::helpers::is_debug_mode_util::isDebugMode() {
+        if self.name != "REQUEST" && super::helpers::is_debug_mode_util::isDebugMode()
+            && !self.reported_request.swap(true, Ordering::Relaxed) {
             eprintln!("{} introspected as request-scoped", self.name);
         }
     }
     fn printIntrospectedAsDurable(&self) {
-        if super::helpers::is_debug_mode_util::isDebugMode() {
+        if super::helpers::is_debug_mode_util::isDebugMode()
+            && !self.reported_durable.swap(true, Ordering::Relaxed) {
             eprintln!("{} introspected as durable", self.name);
         }
     }
-    fn generateUuid(name: &str, host: &str, token: &InjectionToken) -> String {
-        let key = if name.is_empty() {
-            format!("{token:?}{host}")
+    fn generateUuid(name: &str, host: &str) -> String {
+        // The native name is always present, even when it is an empty string.
+        if name.is_empty() && host.is_empty() {
+            UuidFactory::random_id()
         } else {
-            format!("{name}{host}")
-        };
-        UuidFactory::get(&key)
+            UuidFactory::get(&format!("{name}{host}"))
+        }
     }
     pub fn host_name(&self) -> &str {
         &self.hostName
@@ -1723,10 +1807,85 @@ impl Drop for InstanceWrapper {
                     .cloned()
                     .collect::<Vec<_>>();
                 keys.into_iter()
-                    .filter_map(|k| slots.remove(&k))
+                    .filter_map(|k| slots.shift_remove(&k))
                     .collect::<Vec<_>>()
             };
             drop(removed);
         }
+    }
+}
+
+#[cfg(test)]
+mod review_slots {
+    use super::*;
+
+    #[test]
+    fn wrapper_reset_and_dependency_enumeration_preserve_edge_order() {
+        struct Service;
+        let mut meta = InstanceWrapperMetadata::new(InjectionToken::of::<Service>(), "Service");
+        meta.metatype = Some(Metatype::Class {
+            type_id: std::any::TypeId::of::<Service>(),
+            prototype: None,
+        });
+        let host = InstanceWrapper::new(meta);
+        assert!(host.isNewable());
+        assert!(!host.id().is_empty());
+        host.set_instance(Arc::new(Service));
+        assert!(host.instance().unwrap().is::<Service>());
+        host.resetStaticInstance();
+        assert!(host.instance().is_none());
+        let make = |name: &str| {
+            InstanceWrapper::new(InstanceWrapperMetadata::new(
+                InjectionToken::named(name),
+                name,
+            ))
+        };
+        let ctor = make("ctor");
+        let prop = make("prop");
+        let enhancer = make("enhancer");
+        assert!(!ctor.isNewable());
+        host.addCtorMetadata(1, ctor.clone());
+        host.addPropertiesMetadata("role", prop.clone());
+        host.addEnhancerMetadata(enhancer.clone());
+        assert!(Arc::ptr_eq(&host.getEnhancersMetadata()[0], &enhancer));
+        let dependencies = host.getDependencyWrappers();
+        assert_eq!(dependencies.len(), 3);
+        for (actual, expected) in dependencies.iter().zip([ctor, prop, enhancer]) {
+            assert!(Arc::ptr_eq(actual, &expected));
+        }
+    }
+
+    #[test]
+    fn hook_groups_skip_request_scope_and_sort_levels_numerically() {
+        use crate::hooks::utils::{
+            get_instances_grouped_by_hierarchy_level::getInstancesGroupedByHierarchyLevel,
+            get_sorted_hierarchy_levels::{HierarchyOrder, getSortedHierarchyLevels},
+        };
+        let make = |level, name: &str, scope| {
+            let mut meta = InstanceWrapperMetadata::new(InjectionToken::named(name), name);
+            meta.scope = scope;
+            let w = InstanceWrapper::new(meta);
+            w.set_hierarchyLevel(level);
+            w.set_instance(Arc::new(name.to_owned()));
+            (w.token.clone(), w)
+        };
+        let a = [make(10, "a", Scope::DEFAULT), make(2, "b", Scope::DEFAULT)];
+        let b = [make(2, "c", Scope::DEFAULT), make(3, "r", Scope::REQUEST)];
+        let groups = getInstancesGroupedByHierarchyLevel(&[&a, &b]);
+        assert_eq!(
+            getSortedHierarchyLevels(&groups, HierarchyOrder::ASC),
+            [2, 10]
+        );
+        assert_eq!(
+            getSortedHierarchyLevels(&groups, HierarchyOrder::DESC),
+            [10, 2]
+        );
+        assert_eq!(
+            groups[&2]
+                .iter()
+                .map(|v| v.downcast_ref::<String>().unwrap().as_str())
+                .collect::<Vec<_>>(),
+            ["b", "c"]
+        );
     }
 }

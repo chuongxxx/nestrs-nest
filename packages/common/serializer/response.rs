@@ -112,21 +112,14 @@ async fn mapValue(value: Instance, http: bool, project: Project) -> Result<Insta
         }) as crate::utils::map_streaming_body::ChunkMapper
     };
     if let Some(body) = value.downcast_ref::<StreamingBody>() {
-        return if http {
+        return if http && !crate::contracts::streaming_body::isStreamingBodyConsumed(body) {
             Ok(Arc::new(mapStreamingBody(body, mapChunk())?))
         } else {
             Ok(value)
         };
     }
-    if let Some(web) = value.downcast_ref::<WebResponse>() {
-        if http && let Some(body) = &web.body {
-            return Ok(Arc::new(WebResponse {
-                status: web.status,
-                headers: web.headers.clone(),
-                body: Some(mapStreamingBody(body, mapChunk())?),
-                fetched: web.fetched,
-            }));
-        }
+    // Fetch responses are opaque. Only map an exposed async body.
+    if value.is::<WebResponse>() {
         return Ok(value);
     }
     if value

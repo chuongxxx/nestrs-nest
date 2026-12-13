@@ -1,0 +1,1 @@
+pub const MULTER_MODULE_ID: &str = "MULTER_MODULE_ID";

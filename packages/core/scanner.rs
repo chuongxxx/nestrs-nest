@@ -12,6 +12,7 @@ use crate::{
 use std::{collections::HashSet, sync::Arc};
 #[derive(Clone)]
 struct ApplicationProvider {
+    adapter: Option<crate::interfaces::module_definition_interface::EnhancerAdapter>,
     kind: crate::constants::EnhancerSubtype,
     enhancerToken: String,
     moduleKey: String,
@@ -20,7 +21,6 @@ struct ApplicationProvider {
 pub struct DependenciesScanner {
     container: Arc<NestContainer>,
     applicationProvidersApplyMap: std::sync::Mutex<Vec<ApplicationProvider>>,
-    enhancerSequence: std::sync::atomic::AtomicU64,
     applicationProvidersApplyGate: std::sync::Mutex<()>,
 }
 impl DependenciesScanner {
@@ -28,7 +28,6 @@ impl DependenciesScanner {
         Self {
             container,
             applicationProvidersApplyMap: Default::default(),
-            enhancerSequence: Default::default(),
             applicationProvidersApplyGate: Default::default(),
         }
     }
@@ -167,12 +166,24 @@ impl DependenciesScanner {
     }
     async fn getOverrideModuleByModule<'a>(
         &self,
-        key: &str,
+        definition: &ModuleDefinition,
         overrides: &'a [ModuleOverride],
     ) -> Result<Option<&'a ModuleOverride>, String> {
+        if overrides.is_empty() { return Ok(None); }
         let compiler = self.container.getModuleCompiler();
+        let (source, dynamic) = compiler.extractMetadata(definition)?;
         for item in overrides {
-            if compiler.compile(&item.moduleToReplace).await?.token == key {
+            // Equal deep hashes need not denote the same registration object.
+            // A forward reference resolves to the identity of its target.
+            if let ModuleDefinition::Forward(reference) = &item.moduleToReplace {
+                reference.await_import().await?;
+            }
+            let (candidate, is_dynamic) = compiler.extractMetadata(&item.moduleToReplace)?;
+            if is_dynamic == dynamic && if dynamic {
+                source.dynamicIdentity == candidate.dynamicIdentity
+            } else {
+                source.module.registration.token == candidate.module.registration.token
+            } {
                 return Ok(Some(item));
             }
         }
@@ -187,19 +198,41 @@ impl DependenciesScanner {
             let ModuleDefinition::Forward(reference) = definition else {
                 unreachable!()
             };
+            reference.await_import().await?;
             resolved = self.resolveForwardReference(reference)?;
             &resolved
         } else {
             definition
         };
-        // Typed enum prevents invalid JS classes/undefined imports entering API.
+        self.validateModuleClass(definition)?;
         self.container.register_module_only(definition).await
+    }
+    fn validateModuleClass(&self, definition: &ModuleDefinition) -> Result<(), String> {
+        use crate::errors::messages::InvalidClassKind;
+        use nest_common::constants::{INJECTABLE_WATERMARK, CONTROLLER_WATERMARK, CATCH_WATERMARK};
+        let (metadata, _) = self.container.getModuleCompiler().extractMetadata(definition)?;
+        let provider = &metadata.module;
+        let marked = |key: &str| provider.metadata.iter().rev()
+            .find(|m| m.method.is_none() && m.key == key)
+            .is_some_and(|m| matches!(m.value, nest_common::MetadataValue::Bool(true)));
+        let kind = if marked(INJECTABLE_WATERMARK) {
+            InvalidClassKind::Provider
+        } else if provider.controller.is_some() || marked(CONTROLLER_WATERMARK) {
+            InvalidClassKind::Controller
+        } else if marked(CATCH_WATERMARK) {
+            InvalidClassKind::Filter
+        } else {
+            return Ok(());
+        };
+        Err(crate::errors::exceptions::invalid_class_module_exception::InvalidClassModuleException::new(&provider.registration.name, &[], kind).to_string())
     }
     async fn overrideModule(
         &self,
         definition: &ModuleDefinition,
         replacement: &ModuleDefinition,
     ) -> Result<crate::injector::container::AddModuleResult, String> {
+        self.container.getModuleCompiler().compile(replacement).await?;
+        self.validateModuleClass(replacement)?;
         self.container
             .replace_module_only(definition, replacement)
             .await
@@ -210,7 +243,7 @@ impl DependenciesScanner {
         key: &str,
         overrides: &[ModuleOverride],
     ) -> Result<crate::injector::container::AddModuleResult, String> {
-        if let Some(item) = self.getOverrideModuleByModule(key, overrides).await? {
+        if let Some(item) = self.getOverrideModuleByModule(definition, overrides).await? {
             if self.container.getModuleByKey(key).is_some() {
                 return Err("cannot replace an already registered module during scan".into());
             }
@@ -317,6 +350,7 @@ impl DependenciesScanner {
                     .container
                     .metadata(&module.token())
                     .ok_or("missing module metadata")?;
+                ModuleDefinition::settle_imports(&metadata.imports).await;
                 stack.extend(metadata.imports.iter().rev().cloned());
                 modules.push(module);
             }
@@ -567,22 +601,19 @@ impl DependenciesScanner {
                 .find(|(k, _)| *k == name)
         {
             let name = name.clone();
-            let mut apply = self.applicationProvidersApplyMap.lock().unwrap();
-            // Distinguish repeated APP_* providers in one module, without introducing a second DI container.
-            let sequence = self
-                .enhancerSequence
-                .fetch_update(
-                    std::sync::atomic::Ordering::Relaxed,
-                    std::sync::atomic::Ordering::Relaxed,
-                    |value| value.checked_add(1),
-                )
-                .map_err(|_| "global enhancer sequence exhausted")?;
-            let key = InjectionToken::named(format!("{name} (native:{token}:{sequence})"));
+            let uuid = crate::inspector::uuid_factory::UuidFactory::get(&name);
+            let key = InjectionToken::named(format!("{name} (UUID: {uuid})"));
             provider.registration.token = key.clone();
-            let key = self
-                .container
-                .add_provider_with_subtype(provider, token, Some(*kind))?;
-            apply.push(ApplicationProvider {
+            let adapter = provider.enhancer_adapter;
+            if Self::isRequestOrTransient(provider.registration.scope) {
+                self.container.add_injectable_with_subtype(provider, token, None, Some(*kind))?;
+            } else {
+                self.container.add_provider_with_subtype(provider, token, Some(*kind))?;
+            }
+            // A value decorator can run application code during registration.
+            // Do not hold the publication mutex while invoking it.
+            self.applicationProvidersApplyMap.lock().unwrap().push(ApplicationProvider {
+                adapter,
                 kind: *kind,
                 enhancerToken: name,
                 moduleKey: token.into(),
@@ -616,7 +647,7 @@ impl DependenciesScanner {
                 .container
                 .getModuleByKey(&record.moduleKey)
                 .ok_or("global enhancer module missing")?;
-            let (_, target) = injector.getAliasedWrapper(&module, &wrapper)?;
+            let (_, target) = injector.require_alias_target(&module, &wrapper)?;
             if !target.isNotMetatype() && Self::isRequestOrTransient(target.scope()) {
                 wrapper.set_alias_scope(target.scope())?;
             }
@@ -659,10 +690,11 @@ impl DependenciesScanner {
         moduleKey: &str,
         providerKey: &InjectionToken,
     ) -> Result<Arc<InstanceWrapper>, String> {
-        self.container
+        let module = self.container
             .getModuleByKey(moduleKey)
-            .ok_or("global enhancer module missing")?
-            .getProviderByKey(providerKey)
+            .ok_or("global enhancer module missing")?;
+        module.getProviderByKey(providerKey)
+            .or_else(|| module.getWrapper(providerKey, crate::injector::module::HostCollection::Injectables))
             .ok_or_else(|| "global enhancer wrapper missing".into())
     }
     fn isRequestOrTransient(scope: crate::injector::instance_wrapper::Scope) -> bool {
@@ -708,6 +740,7 @@ impl DependenciesScanner {
                     record.kind,
                     wrapper.clone(),
                     ScopedApplicationEnhancer {
+                        adapter: record.adapter,
                         kind: record.kind,
                         providerKey: record.providerKey,
                         module: ModuleRef::new(&self.container, &module),
@@ -734,6 +767,10 @@ impl DependenciesScanner {
                 UninstantiatedGlobalEnhancerException::new(&record.enhancerToken, &wrapper.name)
                     .to_string()
             })?;
+            let instance = match record.adapter {
+                Some(adapt) => adapt(instance)?,
+                None => instance,
+            };
             use crate::helpers::assert_enhancer::{
                 EnhancerKind, assertEnhancer, warnOnInvalidFilter,
             };
@@ -745,10 +782,8 @@ impl DependenciesScanner {
             };
             if let Some(kind) = kind {
                 assertEnhancer(&instance, kind, Some(&wrapper.name)).map_err(|e| e.to_string())?;
-            } else if !warnOnInvalidFilter(&instance, Some(&wrapper.name), |s| {
-                self.container.logger().log(s)
-            }) {
-                continue;
+            } else {
+                warnOnInvalidFilter(&instance, Some(&wrapper.name), |s| self.container.logger().log(s));
             }
             static_values.push((record.kind, instance));
         }
@@ -816,8 +851,39 @@ impl DependenciesScanner {
         let tree = crate::injector::topology_tree::TopologyTree::new(root.clone());
         tree.walk(|module, depth| {
             if !module.isGlobal() {
-                module.set_distance(depth.saturating_sub(1));
+                module.set_distance(depth);
             }
         });
     }
+}
+
+#[cfg(test)]
+#[test]
+fn scanner_forward_ref_and_scope_dispatch_follow_the_resolved_definition() {
+    use crate::injector::instance_wrapper::Scope;
+    use crate::interfaces::module_definition_interface::{ForwardReference, ModuleMetadata};
+    let container = std::sync::Arc::new(crate::injector::container::NestContainer::default());
+    let scanner = DependenciesScanner::new(container.clone());
+    let reference = ForwardReference::new(|| {
+        Ok(ModuleDefinition::dynamic_module(ModuleMetadata::new::<()>(
+            "Target",
+        )))
+    });
+    let definition = ModuleDefinition::Forward(reference);
+    assert!(scanner.isForwardReference(&definition));
+    let ModuleDefinition::Forward(reference) = definition else {
+        unreachable!()
+    };
+    let resolved = scanner.resolveForwardReference(&reference).unwrap();
+    assert!(scanner.isDynamicModule(&resolved));
+    assert!(!scanner.isForwardReference(&resolved));
+    assert!(!DependenciesScanner::isRequestOrTransient(Scope::DEFAULT));
+    assert!(DependenciesScanner::isRequestOrTransient(Scope::REQUEST));
+    assert!(DependenciesScanner::isRequestOrTransient(Scope::TRANSIENT));
+    let core =
+        crate::unit_tests::support::executor::block_on(scanner.registerCoreModule()).unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &core,
+        &container.getInternalCoreModuleRef().unwrap()
+    ));
 }

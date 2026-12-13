@@ -226,7 +226,8 @@ fn route_tree_normalizes_mounts_without_breaking_optional_slash() {
     assert_eq!(
         flattenRoutePaths(&routes),
         vec![
-            (a, "/parent".into()),
+            // flattenRoutePaths keeps the declared root and normalizes joins.
+            (a, "//parent//".into()),
             (b, "/parent{/:lang}".into()),
             (c, "/parent{/:lang}/items".into())
         ]

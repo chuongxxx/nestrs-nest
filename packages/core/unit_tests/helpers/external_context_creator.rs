@@ -161,10 +161,9 @@ fn external_metadata_cache_separates_context_and_metadata_keys_and_honors_option
         .guards
         .push(Arc::new(|_| Box::pin(async { Ok(false) })));
     let call = creator.create(nofilter, callback()).unwrap();
-    assert!(matches!(
-        block_on(call(vec![Arc::new(7usize)])),
-        Err(HttpError::Exception { status: 403, .. })
-    ));
+    let denied = block_on(call(vec![Arc::new(7usize)])).unwrap_err();
+    assert!(denied.typedCause::<nest_common::ForbiddenException>().is_some());
+    assert!(matches!(denied.responseError(), HttpError::Exception { status: 403, .. }));
 }
 
 #[test]
@@ -257,4 +256,31 @@ fn external_pipe_parameters_progress_independently_and_keep_indices() {
     let call = creator.create(d, callback).unwrap();
     block_on(call(vec![Arc::new(1usize), Arc::new(2usize)])).unwrap();
     assert_eq!(count.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn external_pipe_failure_preserves_sibling_work_without_invoking_handler() {
+    let container = Arc::new(NestContainer::default());
+    let creator = ExternalContextCreator::new(&container);
+    let mut d = definition("rpc");
+    let finished = Arc::new(tokio::sync::Notify::new());
+    for index in 0..2 {
+        let finished = finished.clone();
+        let pipe: PipeTransform = Arc::new(move |value, _| {
+            let finished = finished.clone();
+            Box::pin(async move {
+                if index == 0 { return Err("rejected".into()); }
+                tokio::task::yield_now().await;
+                finished.notify_one();
+                Ok(value)
+            })
+        });
+        d.parameters.insert(index, ParamMetadata {
+            index, kind: RouteParamtypes::Body, data: Some(index.to_string()),
+            metatype: None, pipes: vec![pipe], schema: None, factory: None,
+        });
+    }
+    let call = creator.create(d, Arc::new(|_| panic!("handler must not run"))).unwrap();
+    assert!(call(vec![Arc::new(1usize), Arc::new(2usize)]).await.is_err());
+    tokio::time::timeout(std::time::Duration::from_secs(2), finished.notified()).await.unwrap();
 }

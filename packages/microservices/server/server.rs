@@ -29,7 +29,7 @@ impl RpcResult {
         }
     }
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Handlers {
     message: Option<MessageHandler>,
     events: Vec<MessageHandler>,
@@ -90,6 +90,73 @@ impl Server {
             }
         }
     }
+    pub fn addScopedHandler<T, F, Fut>(
+        &self,
+        pattern: impl Into<Value>,
+        isEventHandler: bool,
+        binding: crate::RpcContextCreator<T>,
+        handler: F,
+    ) where
+        T: Send + Sync + 'static,
+        F: Fn(Arc<T>, Value, RpcContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, RpcException>> + Send + 'static,
+    {
+        let mut binding = binding;
+        if binding.metadata().parameters.is_empty() {
+            binding
+                .metadata()
+                .parameters
+                .insert(0, crate::params_factory::RpcParamsFactory::payload());
+        }
+        let binding = Arc::new(binding);
+        let handler = Arc::new(handler);
+        let pattern = pattern.into();
+        self.addHandler(pattern.clone(), isEventHandler, move |data, context| {
+            let request =
+                crate::RequestContextHost::create(pattern.clone(), data.clone(), context.clone());
+            let binding = binding.clone();
+            let handler = handler.clone();
+            async move {
+                let id = binding
+                    .getContextId(request)
+                    .map_err(|_| RpcException::internal())?;
+                let original_context = context.clone();
+                let callback = binding
+                    .create(&id, move |host| {
+                        Arc::new(move |args| {
+                            let host = host.clone();
+                            let handler = handler.clone();
+                            let original_context = original_context.clone();
+                            Box::pin(async move {
+                                let data = args
+                                    .first()
+                                    .and_then(|v| v.downcast_ref::<Value>())
+                                    .cloned()
+                                    .ok_or("missing RPC payload")?;
+                                let context = args
+                                    .get(1)
+                                    .and_then(|v| v.downcast_ref::<RpcContext>())
+                                    .cloned()
+                                    .unwrap_or(original_context);
+                                match handler(host, data, context).await {
+                                    Ok(value) => Ok(Arc::new(value) as Instance),
+                                    Err(error) => Ok(Arc::new(RouteFailure(
+                                        HttpError::new(500, "RPC error").withCause(error),
+                                    ))
+                                        as Instance),
+                                }
+                            })
+                        })
+                    })
+                    .await
+                    .map_err(|_| RpcException::internal())?;
+                let reply = callback(vec![Arc::new(data), Arc::new(context)])
+                    .await
+                    .map_err(externalError)?;
+                responseValue(reply).map(RpcResult::Value)
+            }
+        })
+    }
     pub fn addHandler<F, Fut>(&self, pattern: impl Into<Value>, isEventHandler: bool, callback: F)
     where
         F: Fn(Value, RpcContext) -> Fut + Send + Sync + 'static,
@@ -105,7 +172,14 @@ impl Server {
                 entry.events.push(handler);
                 None
             } else {
-                entry.message.replace(handler)
+                let previous = std::mem::replace(
+                    entry,
+                    Handlers {
+                        message: Some(handler),
+                        events: Vec::new(),
+                    },
+                );
+                Some(previous)
             }
         };
         drop(old);
@@ -133,22 +207,47 @@ impl Server {
             }
         });
     }
+    pub fn getRouteFromPattern(pattern: &str) -> String {
+        let trimmed = pattern.trim_start();
+        let candidate = matches!(
+            trimmed.as_bytes().first(),
+            Some(b'{' | b'[' | b'"' | b'-' | b'0'..=b'9')
+        ) || matches!(trimmed.trim_end(), "true" | "false" | "null");
+        if candidate && pattern.encode_utf16().nth(1024 * 1024).is_none() {
+            if let Ok(v) = serde_json::from_str::<Value>(pattern) {
+                return transformPatternToRoute(&v);
+            }
+        }
+        pattern.to_owned()
+    }
+    pub fn getPatternAsString(pattern: &Value) -> String {
+        if let Some(s) = pattern.as_str() {
+            return s.to_owned();
+        }
+        if crate::exceedsPatternLimits(pattern) {
+            return transformPatternToRoute(pattern);
+        }
+        pattern.to_string()
+    }
+    fn lookup(&self, pattern: &str) -> Option<Handlers> {
+        if let Some(h) = self.handlers.read().unwrap().get(pattern).cloned() {
+            return Some(h);
+        }
+        let route = Self::getRouteFromPattern(pattern);
+        self.handlers.read().unwrap().get(&route).cloned()
+    }
+    pub fn getHandlerByPattern(&self, pattern: &str) -> Option<MessageHandler> {
+        let handlers = self.lookup(pattern)?;
+        handlers
+            .message
+            .or_else(|| handlers.events.into_iter().next())
+    }
     pub async fn handleMessage(
         &self,
         message: ReadPacket,
         scope: RpcContext,
     ) -> Result<RpcResult, RpcException> {
-        let handler = self
-            .handlers
-            .read()
-            .unwrap()
-            .get(&scope.pattern)
-            .and_then(|handlers| {
-                handlers
-                    .message
-                    .clone()
-                    .or_else(|| handlers.events.first().cloned())
-            });
+        let handler = self.getHandlerByPattern(&scope.pattern);
         match handler {
             Some(handler) => handler(message.data, scope).await,
             None => Err(RpcException::new(
@@ -161,19 +260,8 @@ impl Server {
         event: ReadPacket,
         scope: RpcContext,
     ) -> Result<(), RpcException> {
-        let handlers = self
-            .handlers
-            .read()
-            .unwrap()
-            .get(&scope.pattern)
-            .map(|handlers| {
-                if handlers.events.is_empty() {
-                    handlers.message.iter().cloned().collect()
-                } else {
-                    handlers.events.clone()
-                }
-            })
-            .unwrap_or_default();
+        let chain = self.lookup(&scope.pattern).unwrap_or_default();
+        let handlers = chain.message.into_iter().chain(chain.events);
         for handler in handlers {
             let result = handler(event.data.clone(), scope.clone()).await?;
             let mut stream = result.intoStream();
@@ -187,6 +275,9 @@ impl Server {
 fn responseValue(value: Instance) -> Result<Value, RpcException> {
     if let Some(error) = value.downcast_ref::<RouteFailure>() {
         return Err(externalError(error.0.clone()));
+    }
+    if let Some(value) = value.downcast_ref::<String>() {
+        return Ok(Value::String(value.clone()));
     }
     if let Some(value) = value.downcast_ref::<Value>() {
         return Ok(value.clone());

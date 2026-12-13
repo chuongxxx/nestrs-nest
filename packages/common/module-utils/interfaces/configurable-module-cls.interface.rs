@@ -2,12 +2,17 @@ use super::ConfigurableModuleAsyncOptions;
 use crate::{
     FactoryProvider, InjectionToken, Instance, ModuleMetadata, Provider, Scope,
     interfaces::modules::ConfigurableModuleMetadata,
-    module_utils::{constants::CONFIGURABLE_MODULE_ID, utils::getInjectionProviders},
+    module_utils::{constants::CONFIGURABLE_MODULE_ID, utils::getInjectionProvidersForDependencies},
     utils::random_string_generator::randomStringGenerator,
 };
 use std::{marker::PhantomData, sync::Arc};
 
 pub(crate) type DefinitionTransform<M, E> = Arc<dyn Fn(M, &E) -> M + Send + Sync>;
+/// A typed implementation of the named factory selected by setFactoryMethodName.
+/// The module owns the name, so the caller never repeats it at registration.
+pub trait ModuleOptionsFactory<T>: Send + Sync + 'static {
+    fn create(self: Arc<Self>, method: String) -> impl Future<Output = Result<T, String>> + Send;
+}
 pub struct ConfigurableModuleClass<T, E = (), M: ConfigurableModuleMetadata = ModuleMetadata> {
     pub(crate) module: M,
     pub(crate) optionsToken: InjectionToken,
@@ -44,13 +49,11 @@ impl<T: Send + Sync + 'static, E, M: ConfigurableModuleMetadata> ConfigurableMod
     ) -> M::Definition {
         let mut module = self.module.clone();
         module.addImports(options.imports);
-        let inject = options
-            .inject
-            .iter()
-            .map(|dependency| dependency.token.clone())
-            .collect::<Vec<_>>();
-        let mut providers = getInjectionProviders(&options.provideInjectionTokensFrom, &inject);
-        providers.extend(options.providers);
+        let dependencies = getInjectionProvidersForDependencies(
+            &options.provideInjectionTokensFrom,
+            &options.inject,
+        );
+        let mut providers = Vec::new();
         let factory = options.useFactory;
         providers.push(
             FactoryProvider {
@@ -65,6 +68,8 @@ impl<T: Send + Sync + 'static, E, M: ConfigurableModuleMetadata> ConfigurableMod
             }
             .intoProvider("ModuleOptions"),
         );
+        providers.extend(dependencies);
+        providers.extend(options.providers);
         module.addProviders(providers);
         self.finish(module, extras)
     }
@@ -79,6 +84,48 @@ impl<T: Send + Sync + 'static, E, M: ConfigurableModuleMetadata> ConfigurableMod
             )]);
         }
         (self.transform)(module, extras).intoDynamic()
+    }
+    pub fn call(&self, method: &str, options: T) -> Result<M::Definition, String> {
+        if method != self.method {
+            return Err(format!("unknown module method {method}"));
+        }
+        Ok(self.register(options))
+    }
+    pub fn callAsync(
+        &self,
+        method: &str,
+        options: ConfigurableModuleAsyncOptions<T, M::Definition>,
+    ) -> Result<M::Definition, String> {
+        if method != self.asyncMethodName() {
+            return Err(format!("unknown async module method {method}"));
+        }
+        Ok(self.registerAsync(options))
+    }
+    pub fn useExisting<F: ModuleOptionsFactory<T>>(
+        &self,
+        token: InjectionToken,
+    ) -> ConfigurableModuleAsyncOptions<T, M::Definition> {
+        let name = self.factoryMethod.clone();
+        ConfigurableModuleAsyncOptions::useExisting::<F, _, _>(token, move |provider| {
+            provider.create(name.clone())
+        })
+    }
+    pub fn useClass<F: ModuleOptionsFactory<T> + crate::NativeInjectable>(
+        &self,
+    ) -> ConfigurableModuleAsyncOptions<T, M::Definition> {
+        let name = self.factoryMethod.clone();
+        ConfigurableModuleAsyncOptions::useClass::<F, _, _>(move |provider| {
+            provider.create(name.clone())
+        })
+    }
+    pub fn forRoot(&self, options: T) -> Result<M::Definition, String> {
+        self.call("forRoot", options)
+    }
+    pub fn forRootAsync(
+        &self,
+        options: ConfigurableModuleAsyncOptions<T, M::Definition>,
+    ) -> Result<M::Definition, String> {
+        self.callAsync("forRootAsync", options)
     }
     pub fn classMethodName(&self) -> &str {
         &self.method

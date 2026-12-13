@@ -43,3 +43,29 @@ fn stops_on_transform_error() {
         "invalid"
     );
 }
+
+#[test]
+fn apply_accepts_future_in_place_and_skips_transforms_on_rejection() {
+    let consumer = PipesConsumer::default();
+    let first: PipeTransform = Arc::new(|value, meta| {
+        Box::pin(async move {
+            assert_eq!(meta.r#type, "body");
+            Ok(Arc::new(*value.downcast::<usize>().unwrap() + 1) as Instance)
+        })
+    });
+    let result = block_on(consumer.apply(
+        Box::pin(async { Ok(Arc::new(3usize) as Instance) }),
+        metadata(),
+        &[first],
+    ))
+    .unwrap();
+    assert_eq!(*result.downcast::<usize>().unwrap(), 4);
+    let fail: PipeFuture = Box::pin(async { Err("factory".into()) });
+    let never: PipeTransform = Arc::new(|_, _| panic!("unreachable"));
+    assert_eq!(
+        block_on(consumer.apply(fail, metadata(), &[never]))
+            .err()
+            .unwrap(),
+        "factory"
+    );
+}

@@ -78,6 +78,7 @@ fn adapter_param_length_counts_decoded_values_per_segment() {
 #[test]
 fn invalid_exclusions_rejected_at_configuration() {
     let p = CrossOriginProtection::new(Default::default()).unwrap();
+    assert!(p.clone().resolveExclusions(vec![RouteInfo::new("/a", Some("UNREGISTERED"))]).is_err());
     assert!(
         p.clone()
             .resolveExclusions(vec![RouteInfo::new("/a/:", Some("POST"))])

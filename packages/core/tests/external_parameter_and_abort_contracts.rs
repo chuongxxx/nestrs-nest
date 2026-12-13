@@ -1,4 +1,4 @@
-//! R7 regression source; not executed during this source-only pass.
+//! Regression coverage for request parameters, cancellation and HTTP responses.
 use nest_core::adapters::{ConnectionOutcome, HttpRequest, HttpValue, MemoryHttpAdapter};
 use nest_core::helpers::interfaces::ParamMetadata;
 use nest_core::injector::instance_wrapper::{ContextId, InjectionToken, Instance};
@@ -436,4 +436,39 @@ async fn response_controller_native_reply_status_headers_and_redirect_contract()
         response.headers["content-type"],
         ["text/html; charset=utf-8"]
     );
+}
+
+#[tokio::test]
+async fn invalid_sse_and_rejected_models_leave_response_for_filters() {
+    use nest_core::router::{
+        router_execution_context::RouterExecutionContext,
+        router_response_controller::RouterResponseController,
+    };
+    let controller = RouterResponseController::new(Arc::new(MemoryHttpAdapter));
+    let response = RouterExecutionContext::emptyResponse();
+    let request = HttpRequest::new("GET", "/events");
+    let error = controller
+        .sseValue(Arc::new("not a producer"), &response, &request, None)
+        .await
+        .unwrap_err();
+    assert!(error.contains("SSE handler"));
+    let rejected = nest_core::NativeResultStream::new(futures_util::stream::iter([
+        Ok(Arc::new("first") as Instance),
+        Err("rejected model".to_owned()),
+    ]));
+    let error = controller
+        .render(
+            Arc::new(|_, _| panic!("must not render an incomplete model")),
+            "index",
+            Arc::new(rejected),
+            &response,
+            200,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error, "rejected model");
+    let state = response.lock().unwrap();
+    assert!(!state.sent && !state.ended);
+    assert!(state.headers.is_empty());
+    assert!(state.body.is_none());
 }

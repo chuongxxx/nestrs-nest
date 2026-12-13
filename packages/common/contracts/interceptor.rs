@@ -133,6 +133,15 @@ impl NativeResultStream {
         let source = self.source.lock().unwrap().take();
         drop(source);
     }
+    pub fn cancelUnstarted(&self) {
+        // A cold factory has not subscribed yet. Cancelling one response
+        // must not consume other independent subscriptions.
+        let mut guard = self.source.lock().unwrap();
+        if matches!(&*guard, Some(NativeStreamSource::Cold(_))) { return; }
+        let source = guard.take();
+        drop(guard);
+        drop(source);
+    }
     #[doc(hidden)]
     pub fn with_lease(&self, lease: impl Send + Sync + 'static) -> Result<Self, String> {
         let source = self.source.lock().unwrap().take();
@@ -149,6 +158,27 @@ impl NativeResultStream {
                 }))
             }
             None => Err("result stream has already been consumed".into()),
+        }
+    }
+    /// Observe values before interceptor mapping without starting a cold
+    /// producer or turning repeatable subscriptions into a single-use stream.
+    pub fn tap(&self, observe: impl Fn(&Instance) + Send + Sync + 'static) -> Result<Self, String> {
+        use futures_util::StreamExt;
+        let observe = Arc::new(observe);
+        let wrap = move |stream: NativeValueStream| {
+            let observe = observe.clone();
+            stream.inspect(move |result| {
+                if let Ok(value) = result { observe(value); }
+            })
+        };
+        let mut source = self.source.lock().unwrap();
+        if let Some(NativeStreamSource::Cold(factory)) = source.as_ref() {
+            let factory = factory.clone();
+            return Ok(Self::from_factory(move || wrap(factory())));
+        }
+        match source.take() {
+            Some(NativeStreamSource::Owned(stream)) => Ok(Self::new(wrap(stream))),
+            _ => Err("result stream has already been consumed".into()),
         }
     }
     pub fn mapValues(

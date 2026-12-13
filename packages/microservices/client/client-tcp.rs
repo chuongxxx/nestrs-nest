@@ -42,7 +42,7 @@ impl Default for ClientTcpOptions {
 #[derive(Default)]
 struct PendingRequests {
     closed: bool,
-    responses: HashMap<String, mpsc::Sender<WritePacket>>,
+    responses: HashMap<String, (mpsc::Sender<WritePacket>, Instant)>,
 }
 type Pending = Arc<Mutex<PendingRequests>>;
 struct Outbound {
@@ -147,6 +147,7 @@ impl ClientProxy for ClientTCP {
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
                 .map_err(|_| RpcException::new("TCP request IDs exhausted"))?
                 .to_string();
+            let deadline = Instant::now() + self.0.options.requestTimeout;
             let (sender, receiver) = mpsc::channel(self.0.options.packetQueue);
             {
                 let mut pending = connection.pending.lock().unwrap();
@@ -156,13 +157,12 @@ impl ClientProxy for ClientTCP {
                 if pending.responses.len() >= self.0.options.pendingLimit {
                     return Err(RpcException::new("TCP pending request limit reached"));
                 }
-                pending.responses.insert(id.clone(), sender);
+                pending.responses.insert(id.clone(), (sender, deadline));
             }
             let registration = RequestRegistration {
                 id: id.clone(),
                 pending: connection.pending.clone(),
             };
-            let deadline = Instant::now() + self.0.options.requestTimeout;
             publish(
                 &connection,
                 ReadPacket {
@@ -274,13 +274,20 @@ async fn runConnection(
     let (reader, mut writer) = stream.into_split();
     let mut reader = JsonSocketReader::new(reader, options.clone());
     let reading = async {
-        while let Ok(Some(packet)) = reader.readPacket::<WritePacket>().await {
-            let mut requests = pending.lock().unwrap();
-            if let Some(sender) = requests.responses.get(&packet.id) {
+        while let Ok(Some(raw)) = reader.readPacket::<Value>().await {
+            let envelope = crate::IncomingResponseDeserializer::deserialize(raw);
+            let Ok(packet) = serde_json::from_value::<WritePacket>(envelope) else {
+                continue;
+            };
+            // Pause socket reads while the consumer is behind. Never hold the
+            // registry mutex across await. Cancellation drops the receiver.
+            let target = pending.lock().unwrap().responses.get(&packet.id).cloned();
+            if let Some((sender, deadline)) = target {
                 let id = packet.id.clone();
                 let complete = packet.isDisposed || packet.err.is_some();
-                if sender.try_send(packet).is_err() || complete {
-                    requests.responses.remove(&id);
+                let sent = tokio::time::timeout_at(deadline, sender.send(packet)).await;
+                if complete || !matches!(sent, Ok(Ok(()))) {
+                    pending.lock().unwrap().responses.remove(&id);
                 }
             }
         }

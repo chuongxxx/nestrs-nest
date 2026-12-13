@@ -67,7 +67,6 @@ impl GraphInspector {
                 .into_iter()
                 .chain(m.controllers())
                 .chain(m.injectables())
-                .chain(m.middlewares())
             {
                 builder.inspectInstanceWrapper(&w, m);
             }
@@ -108,30 +107,26 @@ impl GraphInspector {
                 source,
                 &p.wrapper,
                 moduleRef,
-                Some(KeyOrIndex::Key(p.key)),
+                Some(p.symbol.map_or_else(|| KeyOrIndex::Key(p.key), KeyOrIndex::Symbol)),
                 InjectionType::Property,
             );
         }
-        for target in source.getEnhancersMetadata() {
-            self.insertClassToClassEdge(source, &target, moduleRef, None, InjectionType::Decorator);
-        }
+        // Decorator edges are emitted by insertEnhancerEdge with method metadata.
     }
     pub fn insertEnhancerMetadataCache(&self, entry: EnhancerMetadataCacheEntry) {
         self.enhancersMetadataCache.lock().unwrap().push(entry);
     }
-    pub fn insertOrphanedEnhancer(&self, entry: OrphanedEnhancerDefinition) {
+    pub fn insertOrphanedEnhancer(&self, mut entry: OrphanedEnhancerDefinition) {
+        if entry.r#ref.is_empty() {
+            entry.r#ref = "Object".into();
+        }
         self.graph.insertOrphanedEnhancer(entry);
     }
     pub fn insertAttachedEnhancer(&self, wrapper: &InstanceWrapper) {
         self.graph.insertAttachedEnhancer(wrapper.id());
     }
     pub fn insertEntrypointDefinition(&self, mut definition: Entrypoint, parentId: &str) {
-        if definition.id.is_none() {
-            definition.id = Some(format!(
-                "{}_{}",
-                definition.classNodeId, definition.methodName
-            ));
-        }
+        definition.id = Some(format!("{}_{}", definition.classNodeId, definition.methodName));
         self.graph.insertEntrypoint(definition, parentId);
     }
     pub fn insertClassNode(&self, moduleRef: &Module, wrapper: &InstanceWrapper, kind: &str) {
@@ -334,7 +329,6 @@ impl GraphInspector {
             ("provider", moduleRef.providers()),
             ("injectable", moduleRef.injectables()),
             ("controller", moduleRef.controllers()),
-            ("middleware", moduleRef.middlewares()),
         ] {
             for (_, w) in collection {
                 if !w.isDetached() {

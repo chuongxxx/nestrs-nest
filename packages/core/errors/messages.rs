@@ -26,7 +26,11 @@ fn getDependencyName(
             }
         }
         Some(InjectionToken::Symbol(id)) => format!("Symbol({id})"),
-        Some(InjectionToken::Type(id)) => format!("{id:?}"),
+        Some(token @ InjectionToken::Type(_)) => token
+            .reflectedName()
+            .map(crate::helpers::messages::shortClassName)
+            .unwrap_or(fallback)
+            .to_owned(),
         _ => fallback.to_owned(),
     }
 }
@@ -52,9 +56,23 @@ pub fn UNKNOWN_DEPENDENCIES_MESSAGE(
     } else {
         &moduleName
     };
-    let solution = format!(
-        "\n\nPotential solutions:\n- If {dependencyName} is a provider, is it part of the current {moduleLabel}?\n- If {dependencyName} is exported from a separate module, is that module imported within {moduleLabel}?\n- Check the NativeInjectable constructor metadata or explicit #[Inject] token.\n\nFor more common dependency resolution issues, see: https://docs.nestjs.com/faq/common-errors"
-    );
+    let module_hint = if moduleName == "current" {
+        String::new()
+    } else {
+        format!("- Is {moduleName} a valid NestJS module?\n")
+    };
+    let missing = context
+        .index
+        .filter(|i| context.dependencies.get(*i).is_none());
+    let solution = if let Some(index) = missing {
+        format!(
+            "\n\nPotential solutions:\n- The dependency at index [{index}] appears to be undefined at runtime\n- Check the NativeInjectable constructor metadata or explicit #[Inject] token.\n\nFor more common dependency resolution issues, see: https://docs.nestjs.com/faq/common-errors"
+        )
+    } else {
+        format!(
+            "\n\nPotential solutions:\n{module_hint}- If {dependencyName} is a provider, is it part of the current {moduleLabel}?\n- If {dependencyName} is exported from a separate @Module, is that module imported within {moduleLabel}?\n  @Module({{\n    imports: [ /* the Module containing {dependencyName} */ ]\n  }})\n\nFor more common dependency resolution issues, see: https://docs.nestjs.com/faq/common-errors"
+        )
+    };
     if let Some(index) = context.index {
         let mut names = context
             .dependencies
@@ -62,10 +80,15 @@ pub fn UNKNOWN_DEPENDENCIES_MESSAGE(
             .map(|t| getDependencyName(Some(t), "+", false))
             .collect::<Vec<_>>();
         if names.len() <= index {
-            names.resize(index + 1, "+".into());
+            names.resize(index + 1, String::new());
         }
         names[index] = "?".into();
-        let tokenFragment = if context.name.is_some() {
+        let moduleName = if missing.is_some() {
+            "current"
+        } else {
+            &moduleName
+        };
+        let tokenFragment = if missing.is_none() && context.name.is_some() {
             format!(" {dependencyName}")
         } else {
             String::new()
@@ -119,7 +142,7 @@ pub fn INVALID_MODULE_MESSAGE(
 ) -> String {
     let parent = getInstanceName(Some(parent)).unwrap_or("module");
     let received_value = if received_type == "string" {
-        format!("{received_value:?}")
+        format!("\"{received_value}\"")
     } else {
         received_value.to_owned()
     };
@@ -150,7 +173,7 @@ pub fn USING_INVALID_CLASS_AS_A_MODULE_MESSAGE(
         ),
         InvalidClassKind::Filter => (
             "Catch",
-            "the \"providers\" array using the APP_FILTER token to apply it globally, or apply it via @UseFilters()",
+            "the \"providers\" array (using the APP_FILTER token to apply it globally) or apply it via @UseFilters()",
         ),
     };
     format!(
@@ -161,7 +184,7 @@ pub fn USING_INVALID_CLASS_AS_A_MODULE_MESSAGE(
 pub fn UNDEFINED_MODULE_MESSAGE(parent: &str, index: usize, scope: &[&str]) -> String {
     let parent = getInstanceName(Some(parent)).unwrap_or("module");
     format!(
-        "Nest cannot create the {parent} instance.\nThe module at index [{index}] of the {parent} \"imports\" array is undefined.\n\nPotential causes:\n- A circular dependency between modules. Use forwardRef() to avoid it.\n- Check your module definitions.\n\nScope [{}]",
+        "Nest cannot create the {parent} instance.\nThe module at index [{index}] of the {parent} \"imports\" array is undefined.\n\nPotential causes:\n- A circular dependency between modules. Use forwardRef() to avoid it. Read more: https://docs.nestjs.com/fundamentals/circular-dependency\n- The module at index [{index}] is of type \"undefined\". Check your import statements and the type of the module.\n\nScope [{}]",
         stringifyScope(scope)
     )
 }
@@ -183,12 +206,12 @@ pub fn UNDEFINED_MODULE_ENTRY_MESSAGE(
         ModuleMetadataKey::Exports => ("export", "exports"),
     };
     format!(
-        "Nest cannot create the {parent} instance.\nThe {entry} at index [{index}] of the {parent} \"{metadata}\" array is undefined."
+        "Nest cannot create the {parent} instance.\nThe {entry} at index [{index}] of the {parent} \"{metadata}\" array is undefined.\n\nPotential causes:\n- A circular import between files, often through a barrel file (index.ts). Read more: https://docs.nestjs.com/fundamentals/circular-dependency\n- The {entry} at index [{index}] is of type \"undefined\". Check your import statements and the type of the {entry}."
     )
 }
 pub fn INVALID_PROVIDER_MESSAGE(token: &InjectionToken, module: &str) -> String {
     format!(
-        "Nest cannot create the {module} instance.\nThe provider {} in the {module} \"providers\" array does not define a valid \"useClass\", \"useValue\", \"useFactory\" or \"useExisting\" property.",
+        "Nest cannot create the {module} instance.\nThe provider {} in the {module} \"providers\" array does not define a valid \"useClass\", \"useValue\", \"useFactory\" or \"useExisting\" property.\n\nPotential causes:\n- The value of \"useClass\", \"useFactory\" or \"useExisting\" is undefined at runtime, often because of a circular import between files. Check your import statements.\n- None of these properties is set, or the one that is set is null.",
         getDependencyName(Some(token), "provider", true)
     )
 }

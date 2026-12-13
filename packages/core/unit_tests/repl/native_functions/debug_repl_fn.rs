@@ -29,3 +29,30 @@ fn debug_uses_live_registry_and_accepts_module_key() {
     assert!(!text(block_on(s.execute("debug()")).unwrap()).contains("ModuleA"));
     block_on(s.close()).unwrap();
 }
+
+#[test]
+fn debug_follows_module_and_provider_registration_order() {
+    let mut s = server();
+    let all = text(block_on(s.execute("debug()")).unwrap());
+    let mut offset = 0;
+    for name in s.context.debugRegistry.keys() {
+        let header = format!("\n{name}:\n");
+        offset += all[offset..].find(&header).unwrap() + header.len() - 1;
+    }
+    let a = text(block_on(s.execute("debug(ModuleA)")).unwrap());
+    assert!(a.find("controllers:").unwrap() < a.find("providers:").unwrap());
+    let providers = a.split_once(" - providers:\n").unwrap().1;
+    let names = providers
+        .lines()
+        .map(|line| {
+            line.trim()
+                .trim_start_matches("◻ ")
+                .rsplit("::")
+                .next()
+                .unwrap()
+        })
+        .filter(|name| matches!(*name, "Service" | "Scoped" | "\"SHARED\""))
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["Service", "Scoped", "\"SHARED\""], "{a}");
+    block_on(s.close()).unwrap();
+}

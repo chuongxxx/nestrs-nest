@@ -33,6 +33,7 @@ impl ModuleCompiler {
             let ModuleDefinition::Forward(reference) = definition else {
                 unreachable!()
             };
+            reference.await_import().await?;
             resolved = self.resolveForwardReference(reference)?;
             &resolved
         } else {

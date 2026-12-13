@@ -17,6 +17,7 @@ pub enum InjectionType {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyOrIndex {
     Key(String),
+    Symbol(u64),
     Index(usize),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]

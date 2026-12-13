@@ -37,6 +37,74 @@ impl Gateway {
         );
         self
     }
+    pub fn subscribeScopedMessage<T, F, Fut>(
+        self,
+        event: impl Into<String>,
+        binding: crate::WsContextCreator<T>,
+        handler: F,
+    ) -> Self
+    where
+        T: Send + Sync + 'static,
+        F: Fn(Arc<T>, Value, GatewayContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<GatewayReply, WsException>> + Send + 'static,
+    {
+        let mut binding = binding;
+        if binding.metadata().parameters.is_empty() {
+            binding
+                .metadata()
+                .parameters
+                .insert(1, crate::params_factory::WsParamsFactory::payload());
+        }
+        let binding = Arc::new(binding);
+        let handler = Arc::new(handler);
+        self.subscribeMessage(event, move |data, context| {
+            let binding = binding.clone();
+            let handler = handler.clone();
+            async move {
+                let id = binding
+                    .getContextId(&context.client)
+                    .map_err(|_| WsException::internal())?;
+                let inner = context.clone();
+                let callback = binding
+                    .create(&id, move |host| {
+                        Arc::new(move |args| {
+                            let host = host.clone();
+                            let handler = handler.clone();
+                            let context = inner.clone();
+                            Box::pin(async move {
+                                let data = args
+                                    .get(1)
+                                    .and_then(|v| v.downcast_ref::<Value>())
+                                    .cloned()
+                                    .ok_or("missing WS payload")?;
+                                match handler(host, data, context).await {
+                                    Ok(reply) => Ok(Arc::new(reply) as Instance),
+                                    Err(error) => Ok(Arc::new(nest_core::RouteFailure(
+                                        nest_core::HttpError::new(500, "WebSocket error")
+                                            .withCause(error),
+                                    ))
+                                        as Instance),
+                                }
+                            })
+                        })
+                    })
+                    .await
+                    .map_err(|_| WsException::internal())?;
+                let reply = callback(vec![
+                    Arc::new(context.client),
+                    Arc::new(data),
+                    Arc::new(context.event),
+                ])
+                .await
+                .map_err(|e| {
+                    e.typedCause::<WsException>()
+                        .cloned()
+                        .unwrap_or_else(WsException::internal)
+                })?;
+                externalReply(reply)
+            }
+        })
+    }
     pub fn subscribeExternalMessage(
         self,
         event: impl Into<String>,
@@ -75,6 +143,12 @@ impl Gateway {
     }
 }
 fn externalReply(result: Instance) -> Result<GatewayReply, WsException> {
+    if let Some(reply) = result.downcast_ref::<GatewayReply>() {
+        return Ok(reply.clone());
+    }
+    if let Some(value) = result.downcast_ref::<String>() {
+        return Ok(GatewayReply::Value(Value::String(value.clone())));
+    }
     let value = if let Some(value) = result.downcast_ref::<Value>() {
         value.clone()
     } else if let Some(value) = result.downcast_ref::<nest_common::HttpValue>() {

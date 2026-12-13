@@ -17,7 +17,10 @@ impl ReplLogger {
             context,
             Some("RoutesResolver" | "RouterExplorer" | "NestApplication")
         ) {
-            (self.sink)(message);
+            match context.filter(|s| !s.is_empty()) {
+                Some(context) => (self.sink)(&format!("[{context}] {message}")),
+                None => (self.sink)(message),
+            }
         }
     }
     pub fn error(&self, message: &str) {

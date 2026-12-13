@@ -78,7 +78,7 @@ fn loader(container: &Arc<NestContainer>, workers: usize) -> InstanceLoader {
     InstanceLoader::new(container.clone(), Injector::new(container.clone()), workers)
 }
 #[test]
-fn bootstrap_prototypes_all_collections_and_constructs_in_global_phases() {
+fn bootstrap_prototypes_all_collections_and_constructs_in_module_phases() {
     let mut metadata = ModuleMetadata::new::<Root>("Root");
     metadata.imports.push(ModuleDefinition::static_module(
         ModuleMetadata::new::<Child>("Child"),
@@ -109,9 +109,10 @@ fn bootstrap_prototypes_all_collections_and_constructs_in_global_phases() {
                         let calls = calls.clone();
                         let protos = protos.clone();
                         let constructed = constructed.clone();
+                        let module_name = m.name().to_owned();
                         move |_| {
                             assert_eq!(protos.load(Ordering::SeqCst), 6);
-                            calls.lock().unwrap().push($label);
+                            calls.lock().unwrap().push((module_name.clone(), $label));
                             constructed.fetch_add(1, Ordering::SeqCst);
                             Ok(Arc::new(<$ty>::default_for_test()) as Instance)
                         }
@@ -156,18 +157,16 @@ fn bootstrap_prototypes_all_collections_and_constructs_in_global_phases() {
     })));
     block_on(loader.createInstancesOfDependencies(None)).unwrap();
     assert_eq!(constructed.load(Ordering::SeqCst), 6);
-    assert_eq!(
-        *calls.lock().unwrap(),
-        vec![
-            "provider",
-            "provider",
-            "injectable",
-            "injectable",
-            "controller",
-            "controller"
-        ]
-    );
-    assert_eq!(*logs.lock().unwrap(), vec!["Root", "Child"]);
+    for module_name in ["Root", "Child"] {
+        let phases = calls.lock().unwrap().iter()
+            .filter(|(name, _)| name == module_name)
+            .map(|(_, phase)| *phase)
+            .collect::<Vec<_>>();
+        assert_eq!(phases, ["provider", "injectable", "controller"]);
+    }
+    let mut initialized = logs.lock().unwrap().clone();
+    initialized.sort();
+    assert_eq!(initialized, vec!["Child", "Root"]);
     let graph = container.serializedGraph().toJSON();
     assert_eq!(graph.status, SerializedGraphStatus::Complete);
     for m in [&module, &child] {
@@ -345,7 +344,7 @@ fn loader_subset_deduplicates_modules_and_preserves_full_snapshot() {
     assert!(block_on(loader.createInstancesOfDependencies(Some(vec![child]))).is_err());
 }
 #[test]
-fn loader_bounds_parallel_jobs_and_preserves_deterministic_failure_order() {
+fn loader_bounds_parallel_jobs_and_reports_first_rejection() {
     let (container, module) = scan(ModuleMetadata::new::<Root>("Root"), Default::default());
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
@@ -370,7 +369,12 @@ fn loader_bounds_parallel_jobs_and_preserves_deterministic_failure_order() {
                             first.wait();
                         }
                         if i == 0 {
-                            thread::sleep(Duration::from_millis(20));
+                            // Job 2 can start only once job 1 has released its permit.
+                            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                            while started.load(Ordering::SeqCst) < 3 {
+                                assert!(std::time::Instant::now() < deadline);
+                                thread::yield_now();
+                            }
                         }
                         active.fetch_sub(1, Ordering::SeqCst);
                         if i < 2 {
@@ -385,7 +389,7 @@ fn loader_bounds_parallel_jobs_and_preserves_deterministic_failure_order() {
     }
     let error = block_on(loader(&container, 2).createInstancesOfDependencies(Some(vec![module])))
         .unwrap_err();
-    assert_eq!(error, "error-0");
+    assert_eq!(error, "error-1");
     assert_eq!(peak.load(Ordering::SeqCst), 2);
     assert_eq!(started.load(Ordering::SeqCst), 6);
     assert_eq!(active.load(Ordering::SeqCst), 0);

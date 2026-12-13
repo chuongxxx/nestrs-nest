@@ -16,7 +16,7 @@ use std::{
     collections::HashMap,
     future::Future,
     sync::{Arc, Mutex, Weak},
-    task::{Poll, Waker},
+
     thread,
 };
 // Per-poll native scope. No thread-local guard is held across a suspension,
@@ -38,6 +38,27 @@ pub(crate) fn with_lazy_build_scope<T>(container: &Arc<NestContainer>, f: impl F
     let _exit = Exit;
     f()
 }
+type LoadResult = Result<ModuleRef, String>;
+type Waiter = tokio::sync::oneshot::Sender<LoadResult>;
+pub(crate) type Flights = Mutex<HashMap<String, Vec<Waiter>>>;
+
+// The build owns the registration even when the initiating caller is cancelled.
+// Never wake a waiter while holding the map lock.
+struct Flight {
+    container: Arc<NestContainer>,
+    token: String,
+    result: Option<LoadResult>,
+}
+impl Drop for Flight {
+    fn drop(&mut self) {
+        let waiters = self.container.lazy_flights.lock().unwrap().remove(&self.token);
+        let result = self.result.take().unwrap_or_else(|| Err("lazy module build aborted".into()));
+        for waiter in waiters.into_iter().flatten() {
+            let _ = waiter.send(result.clone());
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct LazyModuleLoader {
     container: Weak<NestContainer>,
@@ -89,58 +110,34 @@ impl LazyModuleLoader {
             && let Some(module) = container.getModuleByKey(&token)
             && module.is_bootstrap_ready()
         {
-            return Ok(self.getTargetModuleRef(&container, &module));
+            return self.getTargetModuleRef(&module);
         }
-        let loader = self.clone();
-        if tokio::runtime::Handle::try_current().is_ok() {
-            // Let registration finish or roll back even if its original caller is
-            // cancelled. No blocking std mutex on an async executor worker.
-            return tokio::spawn(async move {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let start = {
+            let mut flights = container.lazy_flights.lock().unwrap();
+            let waiting = flights.entry(token.clone()).or_default();
+            waiting.push(tx);
+            waiting.len() == 1
+        };
+        if start {
+            let mut flight = Flight { container, token, result: None };
+            let loader = self.clone();
+            let build = async move {
                 let _gate = loader.gate.lock().await;
-                loader
-                    .buildModules(&container, &definition, &token, options)
-                    .await
-            })
-            .await
-            .map_err(|e| format!("lazy module loading task failed: {e}"))?;
-        }
-        let completion = Arc::new(Mutex::new((
-            None::<Result<ModuleRef, String>>,
-            None::<Waker>,
-        )));
-        let result_state = completion.clone();
-        thread::Builder::new()
-            .name("nest-lazy-load".into())
-            .spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    block_on(async {
-                        let _gate = loader.gate.lock().await;
-                        loader
-                            .buildModules(&container, &definition, &token, options)
-                            .await
-                    })
-                }))
-                .unwrap_or_else(|_| Err("lazy module loading panicked".into()));
-                let waker = {
-                    let mut state = result_state.lock().unwrap();
-                    state.0 = Some(result);
-                    state.1.take()
-                };
-                if let Some(w) = waker {
-                    w.wake();
-                }
-            })
-            .map_err(|e| e.to_string())?;
-        std::future::poll_fn(|cx| {
-            let mut state = completion.lock().unwrap();
-            if let Some(result) = state.0.take() {
-                Poll::Ready(result)
+                flight.result = Some(loader.buildModules(
+                    &flight.container, &definition, &flight.token, options,
+                ).await);
+                drop(_gate);
+                drop(flight);
+            };
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(build);
             } else {
-                state.1 = Some(cx.waker().clone());
-                Poll::Pending
+                thread::Builder::new().name("nest-lazy-load".into())
+                    .spawn(move || block_on(build)).map_err(|e| e.to_string())?;
             }
-        })
-        .await
+        }
+        rx.await.map_err(|_| "lazy module build cancelled".to_owned())?
     }
     async fn buildModules(
         &self,
@@ -154,7 +151,7 @@ impl LazyModuleLoader {
             if let Some(module) = container.getModuleByKey(token)
                 && module.is_bootstrap_ready()
             {
-                return Ok(self.getTargetModuleRef(container, &module));
+                return self.getTargetModuleRef(&module);
             }
         }
         let mut build = std::pin::pin!(
@@ -176,7 +173,7 @@ impl LazyModuleLoader {
         if let Some(module) = container.getModuleByKey(token)
             && module.is_bootstrap_ready()
         {
-            return Ok(self.getTargetModuleRef(container, &module));
+            return self.getTargetModuleRef(&module);
         }
         let scanner = DependenciesScanner::new(container.clone());
         let existing = container.getModules().values();
@@ -266,13 +263,8 @@ impl LazyModuleLoader {
                 Injector::new(container.clone()),
                 self.workers,
             ).for_lazy_build();
-            if options.logger {
-                let container = Arc::downgrade(container);
-                instanceLoader.setLogger(Some(Arc::new(move |name| {
-                    if let Some(container) = container.upgrade() {
-                        container.logger().log(format!("Lazy module initialized: {name}"));
-                    }
-                })));
+            if !options.logger {
+                instanceLoader.setLogger(None);
             }
             // Preserve scanning order; the map is for membership, not iteration order.
             instanceLoader
@@ -286,7 +278,7 @@ impl LazyModuleLoader {
                     dependency_cause = Some(error.graph_cause());
                     error.to_string()
                 })?;
-            Ok(self.getTargetModuleRef(container, &target))
+            self.getTargetModuleRef(&target)
         }
         .await;
         rollback.committed = result.is_ok();
@@ -324,11 +316,29 @@ impl LazyModuleLoader {
     fn createLazyModulesContainer(&self, modules: &[Arc<Module>]) -> HashMap<String, Arc<Module>> {
         modules.iter().map(|m| (m.token(), m.clone())).collect()
     }
-    fn getTargetModuleRef(
-        &self,
-        container: &Arc<NestContainer>,
-        module: &Arc<Module>,
-    ) -> ModuleRef {
-        ModuleRef::new(container, module)
+    fn getTargetModuleRef(&self, module: &Arc<Module>) -> Result<ModuleRef, String> {
+        use crate::injector::instance_wrapper::InjectionToken;
+        module.getProviderByKey(&InjectionToken::of::<ModuleRef>())
+            .and_then(|wrapper| wrapper.instance())
+            .and_then(|instance| instance.downcast::<ModuleRef>().ok())
+            .map(|reference| (*reference).clone())
+            .ok_or_else(|| format!("ModuleRef provider unavailable for {}", module.name()))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn lazy_map_uses_compiled_token_and_retains_last_module() {
+    let container = Arc::new(NestContainer::default());
+    let loader = LazyModuleLoader::new(&container, 2);
+    let a = Module::new::<u8>("Same");
+    let b = Module::new::<u16>("Same");
+    let c = Module::new::<u32>("Other");
+    a.set_token("first");
+    b.set_token("second");
+    c.set_token("first");
+    let map = loader.createLazyModulesContainer(&[a, b.clone(), c.clone()]);
+    assert_eq!(map.len(), 2);
+    assert!(Arc::ptr_eq(&map["first"], &c));
+    assert!(Arc::ptr_eq(&map["second"], &b));
 }

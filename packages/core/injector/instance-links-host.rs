@@ -106,12 +106,9 @@ impl InstanceLinksHost {
     fn getInstanceNameByToken(&self, token: &InjectionToken) -> String {
         match token {
             InjectionToken::String(name) => name.clone(),
-            InjectionToken::Type(_) => self
-                .instanceLinks
-                .get(token)
-                .and_then(|links| links.first())
-                .map(|link| link.wrapperRef.name.clone())
-                // An unregistered Rust TypeId contains no printable type name.
+            InjectionToken::Type(_) => token.reflectedName()
+                .map(|name| crate::helpers::messages::shortClassName(name).to_owned())
+                .or_else(|| self.instanceLinks.get(token)?.first().map(|link| link.wrapperRef.name.clone()))
                 .unwrap_or_else(|| format!("{token:?}")),
             InjectionToken::Symbol(_) => format!("{token:?}"),
         }

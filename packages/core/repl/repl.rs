@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     injector::abstract_instance_resolver::InstanceResult,
-    interfaces::module_definition_interface::ModuleDefinition,
+    interfaces::module_definition_interface::IntoModuleDefinition,
     nest_application_context::NestApplicationContext,
     nest_factory::{NestFactory, NestFactoryOptions},
 };
@@ -21,7 +21,7 @@ impl Default for ReplOptions {
     fn default() -> Self {
         Self {
             prompt: "> ".into(),
-            factory: Default::default(),
+            factory: NestFactoryOptions::embedded(),
             nativeFunctions: Vec::new(),
         }
     }
@@ -35,6 +35,8 @@ pub struct ReplServer {
 }
 impl ReplServer {
     pub fn new(app: NestApplicationContext, options: ReplOptions) -> Self {
+        // EOF, .exit and explicit close all release one console session.
+        let _ = app.useSingleShutdown();
         let context = ReplContext::new(app.clone(), options.nativeFunctions);
         let mut scope = ReplScope::new();
         assignToObject(&mut scope, &context.globalScope);
@@ -63,7 +65,8 @@ impl ReplServer {
         if self.exited {
             return Err("REPL session is closed".into());
         }
-        let (name, args) = parse_command(line)?;
+        let (name, arguments) = parse_command(line, 0)?;
+        let args = resolve_args(&self.context, arguments).await?;
         match name.as_str() {
             "" => Ok(ReplValue::Empty),
             ".clear" => {
@@ -89,9 +92,10 @@ impl ReplServer {
                     }
                     Ok(help)
                 } else if let [name] = args.as_slice() {
-                    if let Some(description) =
-                        super::repl_native_commands::defineDefaultCommandsOnRepl()
-                            .get(name.as_str())
+                    let commands = super::repl_native_commands::defineDefaultCommandsOnRepl();
+                    if let Some(description) = commands
+                        .get(name.as_str())
+                        .or_else(|| commands.get(format!(".{name}").as_str()))
                     {
                         return Ok(ReplValue::Text(format!("{name}: {description}")));
                     }
@@ -168,7 +172,42 @@ fn display_instance(instance: &crate::injector::instance_wrapper::Instance) -> S
     }
     format!("Native instance ({:?})", instance.as_ref().type_id())
 }
-fn parse_command(input: &str) -> Result<(String, Vec<String>), String> {
+enum Argument {
+    Literal(String),
+    Call(String, Vec<Argument>),
+}
+
+// Parse the entire expression before executing commands. Evaluate operands in
+// source order, just as in a direct call. Never reinterpret quoted user data.
+async fn resolve_args(ctx: &ReplContext, args: Vec<Argument>) -> Result<Vec<String>, String> {
+    let mut values = Vec::with_capacity(args.len());
+    for arg in args {
+        let value = match arg {
+            Argument::Literal(value) => value,
+            Argument::Call(name, args) => {
+                let inputs = Box::pin(resolve_args(ctx, args)).await?;
+                match ctx.invoke(&name, &inputs).await? {
+                    ReplValue::Text(value) => value,
+                    ReplValue::Instance(result) => {
+                        let instance = result.one()?;
+                        instance
+                            .downcast_ref::<String>()
+                            .cloned()
+                            .or_else(|| instance.downcast_ref::<&str>().map(|s| s.to_string()))
+                            .ok_or("nested provider must return a string token")?
+                    }
+                    _ => return Err("command does not produce an argument".into()),
+                }
+            }
+        };
+        values.push(value);
+    }
+    Ok(values)
+}
+fn parse_command(input: &str, depth: usize) -> Result<(String, Vec<Argument>), String> {
+    if depth > 32 {
+        return Err("command nesting exceeds 32 levels".into());
+    }
     let input = input.trim();
     if input.is_empty() {
         return Ok((String::new(), vec![]));
@@ -184,6 +223,9 @@ fn parse_command(input: &str) -> Result<(String, Vec<String>), String> {
     {
         return Err("invalid command name".into());
     }
+    if depth > 0 && name.starts_with('.') {
+        return Err("session commands cannot be nested".into());
+    }
     let rest = input[end..].trim();
     let (args, parenthesized) = if let Some(rest) = rest.strip_prefix('(') {
         (rest.strip_suffix(')').ok_or("unclosed command")?, true)
@@ -191,74 +233,75 @@ fn parse_command(input: &str) -> Result<(String, Vec<String>), String> {
         (rest, false)
     };
     let mut words = Vec::new();
-    let mut current = String::new();
+    let mut start = 0;
     let mut quote = None;
-    let mut escape = false;
-    let mut has_value = false;
-    let mut ended_with_comma = false;
-    for ch in args.chars() {
-        if escape {
-            current.push(ch);
-            escape = false;
-            continue;
-        }
-        if let Some(q) = quote {
+    let mut escaped = false;
+    let mut nesting = 0usize;
+    let mut call = false;
+    let mut literal = String::new();
+    for (pos, ch) in args
+        .char_indices()
+        .chain(std::iter::once((args.len(), ',')))
+    {
+        if escaped {
+            literal.push(ch);
+            escaped = false;
+        } else if let Some(q) = quote {
             if ch == q {
                 quote = None;
             } else if ch == '\\' {
-                escape = true;
+                escaped = true;
             } else {
-                current.push(ch);
+                literal.push(ch);
             }
-            continue;
-        }
-        match ch {
-            '\'' | '"' => {
-                quote = Some(ch);
-                has_value = true;
-                ended_with_comma = false;
-            }
-            ',' if parenthesized => {
-                if !has_value {
+        } else if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+        } else if parenthesized && ch == '(' {
+            nesting += 1;
+            call = true;
+        } else if parenthesized && ch == ')' {
+            nesting = nesting
+                .checked_sub(1)
+                .ok_or("unexpected closing parenthesis")?;
+        } else if nesting == 0
+            && (pos == args.len()
+                || (parenthesized && ch == ',')
+                || (!parenthesized && ch.is_whitespace()))
+        {
+            let raw = args[start..pos].trim();
+            if raw.is_empty() {
+                if parenthesized && (!words.is_empty() || pos < args.len()) {
                     return Err("empty argument".into());
                 }
-                words.push(current.trim().to_owned());
-                current.clear();
-                has_value = false;
-                ended_with_comma = true;
+            } else if call {
+                let (name, nested) = parse_command(raw, depth + 1)?;
+                words.push(Argument::Call(name, nested));
+            } else {
+                let text = if raw.starts_with(['\'', '"']) && raw.ends_with(['\'', '"']) {
+                    let before = args[start..pos].len() - args[start..pos].trim_start().len();
+                    let after = args[start..pos].len() - args[start..pos].trim_end().len();
+                    &literal[before..literal.len() - after]
+                } else {
+                    literal.trim()
+                };
+                words.push(Argument::Literal(text.to_owned()));
             }
-            _ if ch.is_whitespace() && !parenthesized => {
-                if has_value {
-                    words.push(std::mem::take(&mut current));
-                    has_value = false;
-                }
-            }
-            '(' | ')' if parenthesized => return Err("nested expressions are not supported".into()),
-            _ => {
-                current.push(ch);
-                if !ch.is_whitespace() {
-                    has_value = true;
-                    ended_with_comma = false;
-                }
-            }
+            literal.clear();
+            start = pos + ch.len_utf8();
+            call = false;
+        } else {
+            literal.push(ch);
         }
     }
-    if quote.is_some() || escape {
-        return Err("unclosed quoted argument".into());
-    }
-    if ended_with_comma {
-        return Err("trailing comma".into());
-    }
-    if has_value {
-        words.push(if parenthesized {
-            current.trim().to_owned()
-        } else {
-            current
-        });
+    if quote.is_some() || escaped || nesting != 0 {
+        return Err("unclosed argument".into());
     }
     Ok((name.to_owned(), words))
 }
-pub async fn repl(module: &ModuleDefinition, options: ReplOptions) -> Result<ReplServer, String> {
+pub async fn repl<Kind>(
+    module: impl IntoModuleDefinition<Kind>,
+    options: ReplOptions,
+) -> Result<ReplServer, String> {
     let app = NestFactory::createApplicationContext(module, options.factory.clone()).await?;
     Ok(ReplServer::new(app, options))
 }

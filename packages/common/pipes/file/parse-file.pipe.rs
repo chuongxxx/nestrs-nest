@@ -1,4 +1,4 @@
-use super::{FileValidator, ParseFileOptions};
+use super::{FileValidator, IFile, ParseFileOptions};
 use crate::pipes::native_pipe::{NativePipe, TransformFuture, asHttpValue, native_pipe};
 use crate::{HttpError, HttpValue, Instance, contracts::pipe::PipeArgumentMetadata};
 use std::sync::Arc;
@@ -12,35 +12,43 @@ impl ParseFilePipe {
         Self { options }
     }
     pub async fn transform(&self, mut value: HttpValue) -> Result<HttpValue, HttpError> {
-        let missing = matches!(&value, HttpValue::Null)
-            || matches!(&value, HttpValue::Array(files) if files.is_empty())
-            || matches!(&value, HttpValue::Object(file) if file.is_empty());
-        if missing {
+        if Self::thereAreNoFilesIn(&value) {
             if self.options.fileIsRequired {
                 return Err(self.options.pipe.error("File is required"));
             }
-        } else if let HttpValue::Array(files) = &mut value {
-            futures_util::future::try_join_all(files.iter_mut().map(|file| self.validate(file)))
-                .await?;
-        } else {
-            self.validate(&mut value).await?;
+        } else if !self.options.validators.is_empty() {
+            self.validateFilesOrFile(&mut value).await?;
         }
         Ok(value)
     }
-    async fn validate(&self, value: &mut HttpValue) -> Result<(), HttpError> {
-        if self.options.validators.is_empty() {
-            return Ok(());
+    fn thereAreNoFilesIn(value: &HttpValue) -> bool {
+        matches!(value, HttpValue::Null)
+            || matches!(value, HttpValue::Array(files) if files.is_empty())
+            || matches!(value, HttpValue::Object(file) if file.is_empty())
+            || matches!(value, HttpValue::Bytes(bytes) if bytes.is_empty())
+    }
+    async fn validateFilesOrFile(&self, value: &mut HttpValue) -> Result<(), HttpError> {
+        // Keep only one content inspection alive per upload and stop at first error.
+        if let HttpValue::Array(files) = value {
+            for file in files {
+                self.validate(file).await?;
+            }
+            Ok(())
+        } else {
+            self.validate(value).await
         }
+    }
+    async fn validate(&self, value: &mut HttpValue) -> Result<(), HttpError> {
         let HttpValue::Object(file) = value else {
             return Err(self.options.pipe.error("Invalid file"));
         };
         for validator in &self.options.validators {
-            validator
-                .validate(file)
-                .await
-                .map_err(|error| self.options.pipe.error(error))?;
+            self.validateOrThrow(file, validator.as_ref()).await?;
         }
         Ok(())
+    }
+    async fn validateOrThrow(&self, file: &mut IFile, validator: &dyn FileValidator) -> Result<(), HttpError> {
+        validator.validate(file).await.map_err(|error| self.options.pipe.error(error))
     }
     pub fn getValidators(&self) -> &[Arc<dyn FileValidator>] {
         &self.options.validators

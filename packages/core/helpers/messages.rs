@@ -6,8 +6,8 @@ pub(crate) fn shortClassName(name: &str) -> &str {
 pub fn MODULE_INIT_MESSAGE(module: &str) -> String {
     format!("{module} dependencies initialized")
 }
-pub fn ROUTE_MAPPED_MESSAGE(path: &str, method: &str) -> String {
-    format!("Mapped {{{path}, {}}} route", method.to_ascii_uppercase())
+pub fn ROUTE_MAPPED_MESSAGE(path: &str, method: impl std::fmt::Display) -> String {
+    format!("Mapped {{{path}, {}}} route", method.to_string().to_ascii_uppercase())
 }
 fn versions(version: &[Option<String>]) -> String {
     version
@@ -18,12 +18,12 @@ fn versions(version: &[Option<String>]) -> String {
 }
 pub fn VERSIONED_ROUTE_MAPPED_MESSAGE(
     path: &str,
-    method: &str,
+    method: impl std::fmt::Display,
     version: &[Option<String>],
 ) -> String {
     format!(
         "Mapped {{{path}, {}}} (version: {}) route",
-        method.to_ascii_uppercase(),
+        method.to_string().to_ascii_uppercase(),
         versions(version)
     )
 }

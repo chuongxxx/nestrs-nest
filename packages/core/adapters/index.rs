@@ -20,14 +20,15 @@ pub use http_hooks::{
 pub(crate) mod body_parser;
 #[path = "wire-observer.rs"]
 pub(crate) mod wire_observer;
-pub use body_parser::HttpBodyDecoder;
+pub use body_parser::{BodyParserType, HttpBodyDecoder};
 #[path = "payload-options.rs"]
 pub(crate) mod payload_options;
-pub use payload_options::{CompressionOptions, DecompressionOptions, MultipartOptions};
+pub use payload_options::{parse_multipart, CompressionOptions, DecompressionOptions, MultipartOptions};
 
 #[path = "static-assets.rs"]
 pub(crate) mod static_assets;
-pub use static_assets::{StaticAssetsFallbackOptions, StaticAssetsOptions, TransformIndexHtml};
+pub use static_assets::{StaticHeaders, middlewareWithHeaders};
+pub use static_assets::{StaticAssetsFallbackOptions, StaticAssetsMount, StaticAssetsOptions, TransformIndexHtml};
 
 #[path = "upload-storage.rs"]
 pub mod upload_storage;

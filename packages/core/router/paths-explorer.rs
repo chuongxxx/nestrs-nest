@@ -42,3 +42,47 @@ impl PathsExplorer {
             .find(|m| m.methodName == methodName)
     }
 }
+
+pub struct PrototypePathsExplorer<'a>(&'a crate::metadata_scanner::MetadataScanner);
+impl PathsExplorer {
+    pub fn new(scanner: &crate::metadata_scanner::MetadataScanner) -> PrototypePathsExplorer<'_> {
+        PrototypePathsExplorer(scanner)
+    }
+}
+impl PrototypePathsExplorer<'_> {
+    /// Method names are cached by prototype. Always read current descriptors,
+    /// so replacing a handler or its metadata does not reuse a stale callback.
+    pub fn scanForPaths(
+        &self,
+        prototype: &std::sync::Arc<crate::metadata_scanner::Prototype>,
+        methods: &[RouteDefinition],
+    ) -> Vec<RouteDefinition> {
+        let routes = PathsExplorer.scanForPaths(methods);
+        self.0
+            .getAllMethodNames(Some(prototype))
+            .iter()
+            .flat_map(|name| {
+                routes
+                    .iter()
+                    .filter(move |r| &r.methodName == name)
+                    .cloned()
+            })
+            .collect()
+    }
+    pub fn exploreMethodMetadata(
+        &self,
+        prototype: &std::sync::Arc<crate::metadata_scanner::Prototype>,
+        methods: &[RouteDefinition],
+        name: &str,
+    ) -> Option<RouteDefinition> {
+        if !self
+            .0
+            .getAllMethodNames(Some(prototype))
+            .iter()
+            .any(|n| n == name)
+        {
+            return None;
+        }
+        PathsExplorer.exploreMethodMetadata(methods, name)
+    }
+}

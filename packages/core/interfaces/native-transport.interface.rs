@@ -1,11 +1,14 @@
 //! Core lifecycle contract for separately linked native transports. No fake broker or socket engine.
 use crate::{ApplicationConfig, NestApplicationContext, adapters::StreamFuture};
 use std::sync::{Arc, Mutex};
+#[path = "common-websocket-adapter.rs"]
+mod common_websocket_adapter;
+pub use common_websocket_adapter::CommonWebSocketAdapter;
 
 /// Driver must own all protocol resources, and stop must tolerate partial starts
 /// and cancellation. A stopped driver may be started again. Callbacks must not
 /// recursively start/close the owning application.
-pub trait NativeTransport: Send + Sync + 'static {
+pub trait NativeTransport: std::any::Any + Send + Sync + 'static {
     fn start(&self, context: NestApplicationContext) -> StreamFuture;
     fn stop(&self) -> StreamFuture;
     /// Register protocol handler metadata without opening network resources.
@@ -60,9 +63,47 @@ pub struct ConnectedTransport {
     pub options: HybridApplicationOptions,
     pub listenersRegistered: bool,
 }
+/// Controls one hybrid service. Its HTTP owner retains the DI lifecycle.
+#[derive(Clone)]
+pub struct ConnectedMicroservice {
+    registry: Arc<TransportRegistry>,
+    context: NestApplicationContext,
+    index: usize,
+}
+impl ConnectedMicroservice {
+    pub fn registration(&self) -> ConnectedTransport {
+        // Entries are append-only, including during shutdown.
+        self.registry.state.lock().unwrap().entries[self.index].clone()
+    }
+    pub fn getApplicationContext(&self) -> &NestApplicationContext { &self.context }
+    pub fn getTransportServer(&self) -> Arc<dyn NativeTransport> {
+        self.registration().driver
+    }
+    pub async fn listen(&self) -> Result<(), String> {
+        self.context.assertNotInPreviewMode("listen")?;
+        let _gate = self.registry.gate.lock().await;
+        self.context.assertOpen()?;
+        let entry = {
+            let state = self.registry.state.lock().unwrap();
+            if state.closing { return Err("transport registry is closing".into()); }
+            state.entries[self.index].clone()
+        };
+        self.registry.startOne(self.index, entry, self.context.clone()).await
+    }
+    pub async fn close(&self) -> Result<(), String> {
+        let _gate = self.registry.gate.lock().await;
+        let entry = {
+            let state = self.registry.state.lock().unwrap();
+            if state.closed { return state.closeError.clone().map_or(Ok(()), Err); }
+            state.entries[self.index].clone()
+        };
+        self.registry.stopOne(self.index, &entry.driver).await
+    }
+}
 #[derive(Default)]
 struct RegistryState {
     entries: Vec<ConnectedTransport>,
+    stopped: std::collections::HashSet<usize>,
     pending: Vec<(String, Arc<dyn NativeTransport>)>,
     closing: bool,
     closed: bool,
@@ -70,18 +111,20 @@ struct RegistryState {
 }
 #[derive(Default)]
 pub(crate) struct TransportRegistry {
+    subscribers: Mutex<Vec<(String, nest_common::interfaces::TransportEventCallback)>>,
     state: Mutex<RegistryState>,
     gate: tokio::sync::Mutex<()>,
     pendingChanged: tokio::sync::Notify,
+    shutdown: tokio::sync::Notify,
 }
 impl TransportRegistry {
     pub fn register(
-        &self,
+        self: &Arc<Self>,
         name: String,
         driver: Arc<dyn NativeTransport>,
         context: &NestApplicationContext,
         options: HybridApplicationOptions,
-    ) -> Result<(), String> {
+    ) -> Result<ConnectedMicroservice, String> {
         if name.trim().is_empty() {
             return Err("transport name cannot be empty".into());
         }
@@ -123,6 +166,8 @@ impl TransportRegistry {
         let mut state = self.state.lock().unwrap();
         state.pending.retain(|(n, _)| n != &name);
         let closing = state.closing;
+        let index = state.entries.len();
+        let service_context = context.clone().withApplicationConfig(config.clone());
         if result.is_ok() {
             // A registration racing shutdown still belongs to the registry so
             // closeAll can dispose it. Do not publish success to its caller.
@@ -141,19 +186,45 @@ impl TransportRegistry {
         if closing {
             return Err("transport registry is closing".into());
         }
-        Ok(())
+        Ok(ConnectedMicroservice { registry: self.clone(), context: service_context, index })
     }
     pub fn entries(&self) -> Vec<ConnectedTransport> {
         self.state.lock().unwrap().entries.clone()
     }
+    pub fn services(self: &Arc<Self>, context: &NestApplicationContext) -> Vec<ConnectedMicroservice> {
+        self.entries().into_iter().enumerate().map(|(index, entry)| ConnectedMicroservice {
+            registry: self.clone(),
+            context: context.clone().withApplicationConfig(entry.config),
+            index,
+        }).collect()
+    }
     fn set(&self, index: usize, value: TransportState) {
         self.state.lock().unwrap().entries[index].state = value;
+        let status = match value {
+            TransportState::Registered => "registered",
+            TransportState::Starting => "starting",
+            TransportState::Running => "running",
+            TransportState::Stopping => "stopping",
+            TransportState::Failed => "failed",
+        };
+        let subscribers = self.subscribers.lock().unwrap().clone();
+        for (event, callback) in subscribers {
+            if (event == "status" || event == status)
+                && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(status))).is_err()
+            {
+                eprintln!("transport event callback panicked for {status}");
+            }
+        }
     }
     async fn stopOne(&self, index: usize, driver: &Arc<dyn NativeTransport>) -> Result<(), String> {
+        if self.state.lock().unwrap().stopped.contains(&index) { return Ok(()); }
         self.set(index, TransportState::Stopping);
         let result = crate::helpers::rethrow::invoke_callback(|| driver.stop())
             .await
             .and_then(|v| v);
+        if result.is_ok() {
+            self.state.lock().unwrap().stopped.insert(index);
+        }
         self.set(
             index,
             if result.is_ok() {
@@ -213,6 +284,7 @@ impl TransportRegistry {
             if entry.state != TransportState::Registered {
                 self.stopOne(i, &entry.driver).await?;
             }
+            self.state.lock().unwrap().stopped.remove(&i);
             self.prepareOne(i, &entry, &context)?;
             self.set(i, TransportState::Starting);
             crate::helpers::rethrow::invoke_callback(|| {
@@ -233,7 +305,17 @@ impl TransportRegistry {
         Ok(())
     }
     pub async fn startAll(&self, context: NestApplicationContext) -> Result<(), String> {
+        self.startAllReporting(context, None).await
+    }
+    pub(crate) async fn startAllReporting(
+        &self,
+        context: NestApplicationContext,
+        mut failure: Option<tokio::sync::oneshot::Sender<String>>,
+    ) -> Result<(), String> {
+        use futures_util::stream::{FuturesUnordered, StreamExt};
         let _gate = self.gate.lock().await;
+        let shutdown = self.shutdown.notified();
+        tokio::pin!(shutdown);
         let entries = {
             let state = self.state.lock().unwrap();
             if state.closing {
@@ -242,23 +324,26 @@ impl TransportRegistry {
             state.entries.clone()
         };
         context.assertOpen()?;
-        // Like upstream Promise.all, each connected listener may start concurrently.
-        // Unlike dropping other futures on first error, join_all keeps every start
-        // owned until settlement and does not stop successfully started siblings.
-        let results = futures_util::future::join_all(
-            entries
-                .into_iter()
-                .enumerate()
-                .map(|(i, entry)| self.startOne(i, entry, context.clone())),
-        )
-        .await;
-        results
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()
-            .map(|_| ())
+        let mut pending: FuturesUnordered<_> = entries.into_iter().enumerate()
+            .map(|(i, entry)| self.startOne(i, entry, context.clone())).collect();
+        let mut first = None;
+        while !pending.is_empty() {
+            let result = tokio::select! {
+                _ = &mut shutdown => return Err("transport registry is closing".into()),
+                result = pending.next() => result,
+            };
+            if let Some(Err(error)) = result && first.is_none() {
+                if let Some(sender) = failure.take() {
+                    let _ = sender.send(error.clone());
+                }
+                first = Some(error);
+            }
+        }
+        first.map_or(Ok(()), Err)
     }
     pub async fn closeAll(&self) -> Result<(), String> {
         self.state.lock().unwrap().closing = true;
+        self.shutdown.notify_waiters();
         let _gate = self.gate.lock().await;
         if self.state.lock().unwrap().closed {
             return self
@@ -278,15 +363,13 @@ impl TransportRegistry {
             }
             notified.await;
         }
-        for (i, entry) in self.entries().into_iter().enumerate().rev() {
-            if let Err(error) = self.stopOne(i, &entry.driver).await {
-                let mut state = self.state.lock().unwrap();
-                if state.closeError.is_none() {
-                    state.closeError = Some(format!("transport {}: {error}", entry.name));
-                }
-            }
-        }
+        let entries = self.entries();
+        let stops = entries.iter().enumerate().map(|(i, entry)| async move {
+            self.stopOne(i, &entry.driver).await.map_err(|error| format!("transport {}: {error}", entry.name))
+        });
+        let first_error = futures_util::future::join_all(stops).await.into_iter().find_map(Result::err);
         let mut state = self.state.lock().unwrap();
+        state.closeError = first_error;
         state.closed = true;
         state.closeError.clone().map_or(Ok(()), Err)
     }
@@ -297,6 +380,7 @@ impl TransportRegistry {
 pub struct NativeMicroservice {
     context: NestApplicationContext,
     transports: Arc<TransportRegistry>,
+    driver: Arc<dyn NativeTransport>,
 }
 impl NativeMicroservice {
     pub fn fromApplicationContext(
@@ -312,7 +396,7 @@ impl NativeMicroservice {
         let transports = Arc::new(TransportRegistry::default());
         transports.register(
             "microservice".into(),
-            driver,
+            driver.clone(),
             &context,
             HybridApplicationOptions {
                 inheritAppConfig: true,
@@ -322,7 +406,21 @@ impl NativeMicroservice {
         Ok(Self {
             context,
             transports,
+            driver,
         })
+    }
+    pub fn getTransportServer(&self) -> Arc<dyn NativeTransport> {
+        self.driver.clone()
+    }
+    pub fn on(&self, event: &str, callback: nest_common::interfaces::TransportEventCallback) -> Result<(), String> {
+        if !matches!(event, "status" | "registered" | "starting" | "running" | "stopping" | "failed") {
+            return Err(format!("unsupported transport event {event}"));
+        }
+        self.transports.subscribers.lock().unwrap().push((event.to_owned(), callback));
+        Ok(())
+    }
+    pub fn unwrap(&self) -> nest_common::Instance {
+        self.driver.clone()
     }
     pub fn getApplicationContext(&self) -> &NestApplicationContext {
         &self.context

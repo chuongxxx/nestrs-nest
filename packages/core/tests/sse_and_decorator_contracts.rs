@@ -317,9 +317,9 @@ fn mount_policy_preserves_strict_and_supports_last_registration() {
             children: vec![],
         },
     ];
-    assert!(RouterModule::new(&routes).is_err());
+    assert!(RouterModule::new_with_policy(&routes, MountConflictPolicy::Reject).is_err());
     assert_eq!(
-        RouterModule::new_with_policy(&routes, MountConflictPolicy::LastWins)
+        RouterModule::new(&routes)
             .unwrap()
             .getModulePath(&token),
         Some("/new")
@@ -337,7 +337,7 @@ fn mount_policy_preserves_strict_and_supports_last_registration() {
         },
     ];
     assert_eq!(
-        RouterModule::new_nested_with_policy(&nested, MountConflictPolicy::LastWins)
+        RouterModule::new_nested(&nested)
             .unwrap()
             .getModulePath(&token),
         Some("/new")

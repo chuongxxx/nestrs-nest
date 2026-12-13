@@ -24,18 +24,26 @@ impl StreamableFile {
         Self {
             stream,
             options,
-            handleError: Arc::new(|error, response, adapter| {
-                if adapter.isHeadersSent(response) {
-                    adapter.end(response)
+            handleError: Arc::new(|_error, response, adapter| {
+                if adapter.isDestroyed(response) {
+                    Ok(())
+                } else if adapter.isHeadersSent(response) {
+                    if response.lock().unwrap().ended {
+                        adapter.end(response)
+                    } else {
+                        adapter.destroy(response)
+                    }
                 } else {
                     adapter.reply(
                         response,
-                        Some(Arc::new(HttpValue::String(error.to_owned()))),
+                        Some(Arc::new(HttpValue::String("Bad Request".into()))),
                         Some(400),
                     )
                 }
             }),
-            logError: Arc::new(|error| eprintln!("{error}")),
+            logError: Arc::new(|error| {
+                crate::Logger::new("StreamableFile").error(error.to_owned())
+            }),
         }
     }
     pub fn getStream(&self) -> &StreamingBody {

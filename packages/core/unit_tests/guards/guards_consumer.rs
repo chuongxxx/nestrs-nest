@@ -35,3 +35,38 @@ fn guard_propagates_error() {
         Err("denied".into())
     );
 }
+
+#[test]
+fn mixed_guard_results_use_last_emission_and_fail_closed() {
+    use futures_util::stream::iter;
+    block_on(async {
+        let consumer = GuardsConsumer;
+        assert!(!consumer.pickResult(false).await.unwrap());
+        assert!(consumer.pickResult(async { Ok(true) }).await.unwrap());
+        assert!(
+            consumer
+                .pickResult(iter([Ok(false), Ok(true)]))
+                .await
+                .unwrap()
+        );
+        assert!(consumer.pickResult(iter([])).await.is_err());
+        assert_eq!(
+            consumer
+                .pickResult(iter([Ok(true), Err("stop".into())]))
+                .await,
+            Err("stop".into())
+        );
+        let guards = [
+            GuardsConsumer::fromCallback(|_| true),
+            GuardsConsumer::fromCallback(|_| async { Ok(true) }),
+            GuardsConsumer::fromCallback(|_| iter([Ok(true), Ok(false)])),
+            GuardsConsumer::fromCallback(|_| -> bool { panic!("unreachable") }),
+        ];
+        assert!(
+            !consumer
+                .tryActivate(&guards, vec![], None, None, None)
+                .await
+                .unwrap()
+        );
+    });
+}

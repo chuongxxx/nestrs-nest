@@ -19,10 +19,9 @@ impl CustomVersionExtractor {
         Self(Arc::new(extractor))
     }
     pub fn extract(&self, request: &HttpRequest) -> Vec<String> {
-        let mut seen = std::collections::HashSet::new();
-        let mut versions = (self.0)(request);
-        versions.retain(|version| seen.insert(version.clone()));
-        versions
+        // Preserve the extractor's order and multiplicity. A matcher may
+        // cache the result per request, but it must not rewrite it.
+        (self.0)(request)
     }
 }
 impl std::fmt::Debug for CustomVersionExtractor {
@@ -60,6 +59,11 @@ impl VersioningType {
 pub struct VersioningOptions {
     pub strategy: VersioningType,
     pub defaultVersion: Vec<String>,
+}
+impl Default for VersioningOptions {
+    fn default() -> Self {
+        Self { strategy: VersioningType::Uri, defaultVersion: Vec::new() }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouteConflictPolicyLevel {

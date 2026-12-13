@@ -110,6 +110,13 @@ impl StoredUpload {
 }
 #[derive(Clone, Default)]
 pub struct StoredUploads(pub Vec<StoredUpload>);
+
+/// Overlay produced by a route interceptor after guards, before parameter pipes.
+pub struct MultipartFields {
+    pub body: HttpValue,
+    pub file: Option<HttpValue>,
+    pub files: Option<HttpValue>,
+}
 impl StoredUploads {
     pub fn fromRequest(request: &HttpRequest) -> Option<Arc<Self>> {
         request.extensions.get::<Self>()

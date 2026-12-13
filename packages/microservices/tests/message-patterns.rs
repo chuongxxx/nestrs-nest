@@ -16,6 +16,14 @@ async fn emit_can_reach_a_message_handler_without_an_rpc_id() {
             Ok(RpcResult::Empty)
         }
     });
+    let (tx, mut rx) = mpsc::channel(1);
+    registry.addHandler(json!({"z":1,"a":["x",2]}), true, move |data, _| {
+        let tx = tx.clone();
+        async move {
+            tx.send(data).await.unwrap();
+            Ok(RpcResult::Empty)
+        }
+    });
     let options = TcpOptions {
         address: (Ipv4Addr::LOCALHOST, 0).into(),
         ..TcpOptions::default()
@@ -38,6 +46,14 @@ async fn emit_can_reach_a_message_handler_without_an_rpc_id() {
     assert_eq!(
         timeout(Duration::from_secs(2), recv.recv()).await.unwrap(),
         Some(json!({"field": "value"}))
+    );
+    client
+        .emit(json!({"a":["x",2],"z":1.0}), json!(42), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(2), rx.recv()).await.unwrap(),
+        Some(json!(42))
     );
     client.close().await.unwrap();
     server.close().await.unwrap();

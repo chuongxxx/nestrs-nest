@@ -2,6 +2,9 @@ use super::super::{repl_context::ReplContext, repl_function::ReplFunction, repl_
 pub struct HelpReplFn;
 impl HelpReplFn {
     pub fn buildHelpMessage(definition: &ReplFnDefinition) -> String {
+        if definition.description.is_empty() {
+            return definition.name.clone();
+        }
         format!("{} - {}", definition.name, definition.description)
     }
 }
@@ -30,7 +33,7 @@ impl ReplFunction for HelpReplFn {
                 .collect::<Vec<_>>()
                 .join("\n");
             Ok(ReplValue::Text(format!(
-                "Use .help <function> or <function>.help:\n\n{lines}\n"
+                "You can call .help on any function listed below (e.g.: help.help):\n\n{lines}\n"
             )))
         })
     }

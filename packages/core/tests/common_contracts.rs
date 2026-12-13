@@ -121,7 +121,7 @@ impl CommonController {
             "Bad Request",
             HttpExceptionOptions {
                 errorCode: Some("E_COMMON".into()),
-                cause: None,
+                ..Default::default()
             },
         )
         .into())
@@ -150,7 +150,8 @@ async fn common_pipes_exceptions_and_metadata_use_the_live_router() {
         .await
         .unwrap();
     assert_eq!(failed_file.status, Some(400));
-    assert_eq!(responseBody(failed_file), "read failed");
+    // Nest's default StreamableFile handler hides the underlying I/O error.
+    assert_eq!(responseBody(failed_file), "Bad Request");
     let ok = app
         .dispatch(HttpRequest::new("GET", "/common/number/12"))
         .await
@@ -493,4 +494,30 @@ fn console_logger_filters_levels_and_redacts_json_without_mutating_its_input() {
     let logged: Value = serde_json::from_str(&captured[0]).unwrap();
     assert_eq!(logged["message"]["users"][0]["password"], "[REDACTED]");
     assert_eq!(value["users"][0]["password"], "secret");
+}
+
+
+#[tokio::test]
+async fn common_application_api_chains_configuration_and_listens_once() {
+    use nest_common::{INestApplication as App, INestApplicationContext as Context};
+    let definition=TestModule::definition();
+    let app=NestFactory::create(&definition,NestFactoryOptions::embedded(),Arc::new(HyperHttpAdapter)).await.unwrap();
+    let configured=App::setGlobalPrefixWithOptions(&app,"api",Default::default());
+    let configured=App::useGlobalGuards(configured,Vec::new());
+    assert!(std::ptr::eq(&app,configured));
+    let context=App::getApplicationContext(configured);
+    let selected=Context::selectWithOptions(context,&definition,Default::default()).await.unwrap();
+    assert_eq!(selected.selectedModuleKey(),context.selectedModuleKey());
+    let ready=App::init(configured).await.unwrap();
+    assert!(std::ptr::eq(configured,ready));
+    let mut calls=0;
+    let address=App::listenWithCallback(ready,"0",Some("127.0.0.1"),||calls+=1).await.unwrap();
+    assert_eq!(calls,1);
+    let mut socket=tokio::net::TcpStream::connect(address).await.unwrap();
+    socket.write_all(b"GET /api/common/number/12 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+    let mut data=String::new();
+    socket.read_to_string(&mut data).await.unwrap();
+    App::close(ready).await.unwrap();
+    assert!(data.starts_with("HTTP/1.1 200"),"{data}");
+    assert_eq!(data.split_once("\r\n\r\n").unwrap().1,"12");
 }

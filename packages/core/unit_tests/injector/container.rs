@@ -202,7 +202,9 @@ fn clear_removes_modules_and_core_reference() {
     let c = NestContainer::default();
     let module = block_on(c.addModule(&first())).unwrap().moduleRef;
     c.registerCoreModuleRef(module.clone());
+    assert!(Arc::ptr_eq(&module, &c.getModules().internalCoreModule().unwrap()));
     c.clear();
+    assert!(c.getModules().internalCoreModule().is_none());
     assert!(c.getModules().is_empty());
     assert!(c.metadata(&module.token()).is_none());
     assert!(c.getInternalCoreModuleRef().is_none());
@@ -724,7 +726,7 @@ fn registry_cleanup_releases_application_destructors_outside_mutation_lock() {
 }
 
 #[test]
-fn enhancer_registration_retains_subtype_and_host_link() {
+fn custom_enhancer_retains_subtype_without_implicit_host_link() {
     use crate::constants::EnhancerSubtype;
     use crate::injector::instance_wrapper::Scope;
     use crate::injector::module::ProviderRegistration;
@@ -761,7 +763,7 @@ fn enhancer_registration_retains_subtype_and_host_link() {
         )
         .unwrap();
     assert!(
-        host.getEnhancersMetadata()
+        !host.getEnhancersMetadata()
             .iter()
             .any(|w| Arc::ptr_eq(w, &wrapper))
     );
@@ -850,4 +852,34 @@ fn concurrent_dynamic_imports_are_published_once_and_all_present() {
             .all(|r| Arc::ptr_eq(&r.moduleRef, &results[0].moduleRef))
     );
     assert_eq!(c.getModules().len(), 2);
+}
+
+#[test]
+fn dynamic_global_children_bind_before_parent() {
+    let container = NestContainer::default();
+    let target = block_on(container.addModule(&first())).unwrap().moduleRef;
+    let mut parent = ModuleMetadata::new::<Second>("Parent");
+    let mut child = ModuleMetadata::new::<Third>("Child");
+    child.global = true;
+    parent.global = true;
+    parent.imports.push(ModuleDefinition::dynamic_module(child));
+    block_on(container.addDynamicModules(&[ModuleDefinition::dynamic_module(parent)])).unwrap();
+    container.bindGlobalsToImports(&target);
+    assert_eq!(target.imports().iter().map(|m| m.name().to_owned()).collect::<Vec<_>>(), ["Child", "Parent"]);
+}
+
+#[test]
+fn reflected_entry_watermark_uses_class_level_metadata() {
+    let container = NestContainer::default();
+    let target = block_on(container.addModule(&first())).unwrap().moduleRef;
+    let mut provider = NativeProvider::new(crate::injector::module::ProviderRegistration::class::<Second>(
+        "Second", crate::injector::instance_wrapper::Scope::DEFAULT, None,
+    ));
+    provider.metadata.push(nest_common::NativeMetadataEntry {
+        key: nest_common::constants::ENTRY_PROVIDER_WATERMARK.into(),
+        method: None,
+        value: nest_common::MetadataValue::Bool(true),
+    });
+    let key = container.addProvider(provider, &target.token()).unwrap();
+    assert_eq!(target.entryProviders()[0].token, key);
 }

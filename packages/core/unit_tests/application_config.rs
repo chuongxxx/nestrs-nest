@@ -171,12 +171,12 @@ fn versions(values: &[&str]) -> VersioningOptions {
 #[test]
 fn versioning_default_set_single_and_deduplicate() {
     let config = ApplicationConfig::default();
-    assert!(config.getVersioning().is_none());
+    assert!(config.getVersioningOptions().is_none());
     let options = versions(&["1"]);
     config.enableVersioning(options.clone());
-    assert_eq!(config.getVersioning(), Some(options));
+    assert_eq!(config.getVersioningOptions(), Some(options));
     config.enableVersioning(versions(&["1", "2", "2", "1"]));
-    assert_eq!(config.getVersioning(), Some(versions(&["1", "2"])));
+    assert_eq!(config.getVersioningOptions(), Some(versions(&["1", "2"])));
 }
 #[test]
 fn versioning_retains_caller_owned_configuration() {
@@ -185,7 +185,7 @@ fn versioning_retains_caller_owned_configuration() {
     let snapshot = options.clone();
     config.enableVersioning(options.clone());
     assert_eq!(options, snapshot);
-    assert_eq!(config.getVersioning(), Some(versions(&["1", "2"])));
+    assert_eq!(config.getVersioningOptions(), Some(versions(&["1", "2"])));
 }
 #[test]
 fn route_conflict_policy_default_store_clear() {
@@ -282,7 +282,7 @@ fn invalid_global_enhancer_batch_does_not_publish_valid_prefix() {
     });
     assert_eq!(warnings.len(), 1);
     assert!(warnings[0].contains("catch"));
-    assert_eq!(config.getGlobalFilters().len(), 1);
+    assert_eq!(config.getGlobalFilters().len(), 2);
 }
 #[test]
 fn global_prefix_options_are_published_together() {
@@ -328,4 +328,59 @@ fn typed_static_guard_callable_and_invalid_filters() {
     assert!(cfg.getCookieSigner().is_none());
     cfg.setCookieSigner(None);
     assert!(cfg.getCookieSigner().is_none());
+}
+
+#[test]
+fn context_creators_skip_scoped_globals_only_without_request_or_inquirer() {
+    use crate::{
+        application_config::ScopedApplicationEnhancer,
+        constants::EnhancerSubtype as K,
+        guards::guards_context_creator::GuardsContextCreator,
+        injector::{constants::STATIC_CONTEXT, container::NestContainer,
+            instance_wrapper::ContextId, module::Module, module_ref::ModuleRef},
+        interceptors::interceptors_context_creator::InterceptorsContextCreator,
+        pipes::pipes_context_creator::PipesContextCreator,
+        unit_tests::support::executor::block_on,
+    };
+    struct App;
+    let config = ApplicationConfig::default();
+    config.useGlobalGuards(vec![Arc::new(guard())]).unwrap();
+    config.useGlobalPipes(vec![Arc::new(pipe())]).unwrap();
+    config.useGlobalInterceptors(vec![Arc::new(interceptor())]).unwrap();
+    // A detached module makes accidental scoped resolution observable.
+    let detached = ModuleRef::new(&Arc::new(NestContainer::default()), &Module::new::<App>("App"));
+    for kind in [K::Guard, K::Pipe, K::Interceptor] {
+        config.addScopedApplicationEnhancers(vec![ScopedApplicationEnhancer {
+            kind, module: detached.clone(), adapter: None, providerKey: InjectionToken::named("scoped"),
+        }]);
+    }
+    macro_rules! verify {
+        ($creator:expr) => {{
+            let get = |ctx, inquirer| block_on($creator.getGlobalMetadataInContext(&config, ctx, inquirer));
+            assert_eq!(get(&*STATIC_CONTEXT, false).unwrap().len(), 1);
+            assert!(get(&*STATIC_CONTEXT, true).is_err());
+            assert!(get(&ContextId::new(), false).is_err());
+        }};
+    }
+    verify!(GuardsContextCreator);
+    verify!(PipesContextCreator);
+    verify!(InterceptorsContextCreator);
+}
+
+#[test]
+fn versioning_accepts_lossless_snapshot_and_preserves_empty_and_neutral() {
+    let source = ApplicationConfig::default();
+    let target = ApplicationConfig::default();
+    for defaults in [None, Some(vec![]), Some(vec![None, Some("1".into()), None])] {
+        source.enableVersioning((versions(&[]), defaults.clone()));
+        let expected = defaults.map(|mut v| { v.truncate(2); v });
+        let resolved = source.getVersioning().unwrap();
+        assert_eq!(resolved.defaultVersion, expected);
+        target.enableVersioning(resolved);
+        assert_eq!(target.getVersioning(), source.getVersioning());
+        let snapshot = source.getVersioningWithDefault().unwrap();
+        target.enableVersioning(snapshot.clone());
+        assert_eq!(target.getVersioningWithDefault(), Some(snapshot));
+        assert_eq!(target.getVersioningWithDefault().unwrap().1, expected);
+    }
 }

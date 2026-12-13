@@ -34,6 +34,22 @@ async fn routes_engine_io_frames_and_acknowledgements() {
     gateways
         .registerGateway(
             Gateway::new("/")
+                .subscribeMessage("pair", {
+                    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+                    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    move |v, _| {
+                        let active = active.clone();
+                        let barrier = barrier.clone();
+                        async move {
+                            use std::sync::atomic::Ordering::SeqCst;
+                            assert!(active.fetch_add(1, SeqCst) < 2);
+                            barrier.wait().await;
+                            tokio::task::yield_now().await;
+                            active.fetch_sub(1, SeqCst);
+                            Ok(GatewayReply::Value(v))
+                        }
+                    }
+                })
                 .subscribeMessage(
                     "echo",
                     |value, _| async move { Ok(GatewayReply::Value(value)) },
@@ -53,7 +69,10 @@ async fn routes_engine_io_frames_and_acknowledgements() {
         .createNestApplication();
     app.useWebSocketAdapter(Arc::new(IoAdapter::new(
         gateways,
-        IoAdapterOptions::default(),
+        IoAdapterOptions {
+            maxConcurrentMessages: 2,
+            ..Default::default()
+        },
     )))
     .unwrap();
     let addr = app.listenWithHost(0, "127.0.0.1").await.unwrap();
@@ -82,6 +101,25 @@ async fn routes_engine_io_frames_and_acknowledgements() {
             serde_json::from_str::<serde_json::Value>(&event[2..]).unwrap(),
             json!(["published", 17])
         );
+        socket
+            .send(Message::text(
+                r#"422["echo",{"event":"notice","data":false}]"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(engine_packet(&mut socket).await, r#"42["notice",false]"#);
+        for i in 1..=4 {
+            socket
+                .send(Message::text(format!(r#"42{i}["pair",{i}]"#)))
+                .await
+                .unwrap();
+        }
+        let mut received = Vec::new();
+        for _ in 0..4 {
+            received.push(engine_packet(&mut socket).await);
+        }
+        received.sort();
+        assert_eq!(received, ["431[1]", "432[2]", "433[3]", "434[4]"]);
         socket.close(None).await.unwrap();
         app.close().await.unwrap();
     })

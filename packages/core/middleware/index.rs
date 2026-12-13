@@ -20,7 +20,8 @@ pub mod routes_mapper;
 pub mod utils;
 
 pub use builder::{
+    controller, ControllerRoutes, MiddlewareTarget, MiddlewareInput, RouteTargets,
     Middleware, MiddlewareBuilder, MiddlewareEntry, MiddlewareFuture, MiddlewareNext,
-    NestMiddleware, NestModule,
+    AsyncNestModule, NestMiddleware, NestModule,
 };
 pub use routes_mapper::RouteInfo;

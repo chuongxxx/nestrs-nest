@@ -158,7 +158,7 @@ fn pattern_intersection_agrees_with_exhaustive_small_language() {
     for (i, a) in patterns.iter().enumerate() {
         for (j, b) in patterns.iter().enumerate() {
             let oracle = accepted[i].iter().zip(&accepted[j]).any(|(a, b)| *a && *b);
-            assert_eq!(D::pathsCanOverlap(a, b), oracle, "{a} vs {b}");
+            assert_eq!(compiled[i].overlaps(&compiled[j]), oracle, "{a} vs {b}");
         }
     }
 }
@@ -209,8 +209,10 @@ fn host_conflict_matches_case_insensitive_and_parameterized_host_language() {
     ] {
         let conflicts = D::detect(&[route(a), route(b)], None, true);
         assert_eq!(conflicts.len(), 1, "{a} vs {b}");
-        assert_eq!(conflicts[0].kind, RouteConflictKind::Duplicate);
+        assert_eq!(conflicts[0].kind, RouteConflictKind::Shadow);
     }
+    let identical = D::detect(&[route("example.test"), route("example.test")], None, true);
+    assert_eq!(identical[0].kind, RouteConflictKind::Duplicate);
     assert!(
         D::detect(
             &[route(":one.example.test"), route(":two.example.org")],
@@ -219,4 +221,77 @@ fn host_conflict_matches_case_insensitive_and_parameterized_host_language() {
         )
         .is_empty()
     );
+}
+
+#[test]
+fn upstream_conflict_matrix() {
+    let data: serde_json::Value = serde_json::from_str(include_str!("conflict-v12.6.3.json")).unwrap();
+    let paths = data["paths"].as_array().unwrap();
+    for (i, a) in paths.iter().enumerate() {
+        let a = a.as_str().unwrap();
+        let tokens = D::tokenizePath(a).into_iter().map(|t| serde_json::json!({
+            "kind":format!("{:?}", t.kind).to_lowercase(),"value":t.value
+        })).collect::<Vec<_>>();
+        assert_eq!(tokens, *data["segments"][i].as_array().unwrap(), "{a}");
+        for (j, b) in paths.iter().enumerate() {
+            let b = b.as_str().unwrap();
+            for (key,actual) in [("shape",D::pathsHaveSameShape(a,b)),("overlap",D::pathsCanOverlap(a,b))] {
+                assert_eq!(actual, data[key][i].as_str().unwrap().as_bytes()[j] == b'1', "{key} {a} vs {b}");
+            }
+        }
+    }
+}
+
+#[test]
+fn conflicts_distinguish_versions_methods_pairs_and_sort_resolution() {
+    use crate::{
+        application_config::{VersioningOptions, VersioningType},
+        router::{
+            interfaces::{
+                resolved_route_interface::ResolvedRoute,
+                route_conflict_interface::RouteConflictKind as Kind,
+            },
+            router_execution_context::HandlerMetadata,
+        },
+    };
+    use std::sync::Arc;
+    let header = VersioningOptions {
+        strategy: VersioningType::Header("X-Version".into()),
+        defaultVersion: vec![],
+    };
+    let route = |method: &str, versions: &[Option<&str>]| {
+        let mut route = ResolvedRoute::new(
+            method,
+            "/items",
+            HandlerMetadata::new("list", Arc::new(|_, _, _, _| panic!("metadata only"))),
+        )
+        .unwrap();
+        route.version = Some(versions.iter().map(|v| v.map(str::to_owned)).collect());
+        route
+    };
+    let a = route("GET", &[Some("1"), Some("2")]);
+    let b = route("GET", &[Some("2"), Some("1")]);
+    let c = route("ALL", &[None]);
+    let d = route("POST", &[Some("1")]);
+    let conflicts = D::detect(&[a, b, c, d], Some(&header), true);
+    assert_eq!(
+        conflicts
+            .iter()
+            .map(|x| (x.winner, x.shadowed))
+            .collect::<Vec<_>>(),
+        [(0, 1), (0, 2), (1, 2), (2, 3)]
+    );
+    assert_eq!(conflicts[0].kind, Kind::Duplicate);
+    assert!(conflicts.iter().skip(1).all(|c| c.kind == Kind::Shadow));
+    let filtered = D::filterSortResolvedShadows(conflicts, &[3, 2, 0, 1]);
+    assert_eq!(
+        filtered
+            .iter()
+            .map(|x| (x.winner, x.shadowed))
+            .collect::<Vec<_>>(),
+        [(0, 1), (2, 3)]
+    );
+    let disjoint = [route("GET", &[Some("1")]), route("GET", &[Some("3")])];
+    assert!(D::detect(&disjoint, Some(&header), true).is_empty());
+    assert_eq!(D::detect(&disjoint, None, true)[0].kind, Kind::Duplicate);
 }

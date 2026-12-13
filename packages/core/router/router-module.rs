@@ -18,10 +18,10 @@ pub fn ROUTES() -> InjectionToken {
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MountConflictPolicy {
-    /// Retain the original native contract.
-    #[default]
+    /// Opt in to an error when a module has conflicting mounts.
     Reject,
     /// NestJS defines metadata in registration order: the last mount wins.
+    #[default]
     LastWins,
 }
 #[derive(Clone, Default)]
@@ -30,9 +30,8 @@ pub struct RouterModule {
     policy: MountConflictPolicy,
 }
 impl RouterModule {
-    /// Previous standalone registration behavior, retained as the constructor.
     pub fn new(routes: &Routes) -> Result<Self, String> {
-        Self::new_with_policy(routes, MountConflictPolicy::Reject)
+        Self::new_with_policy(routes, MountConflictPolicy::default())
     }
     pub fn new_with_policy(routes: &Routes, policy: MountConflictPolicy) -> Result<Self, String> {
         let mut module = Self {
@@ -42,10 +41,9 @@ impl RouterModule {
         module.initialize(routes)?;
         Ok(module)
     }
-    /// A dynamic module containing the route tree as a value provider. Import
-    /// this definition using the existing module metadata/dynamic_imports API.
+    /// Later mounts of the same module replace earlier metadata, as in NestJS.
     pub fn register(routes: &Routes) -> Result<ModuleDefinition, String> {
-        Self::register_with_policy(routes, MountConflictPolicy::Reject)
+        Self::register_with_policy(routes, MountConflictPolicy::LastWins)
     }
     pub fn register_with_policy(
         routes: &Routes,
@@ -59,7 +57,7 @@ impl RouterModule {
     }
     /// Same dynamic-module integration, retaining bare module children.
     pub fn new_nested(routes: &NestedRoutes) -> Result<Self, String> {
-        Self::new_nested_with_policy(routes, MountConflictPolicy::Reject)
+        Self::new_nested_with_policy(routes, MountConflictPolicy::default())
     }
     pub fn new_nested_with_policy(
         routes: &NestedRoutes,
@@ -73,7 +71,7 @@ impl RouterModule {
         Ok(module)
     }
     pub fn register_nested(routes: &NestedRoutes) -> Result<ModuleDefinition, String> {
-        Self::register_nested_with_policy(routes, MountConflictPolicy::Reject)
+        Self::register_nested_with_policy(routes, MountConflictPolicy::LastWins)
     }
     pub fn register_nested_with_policy(
         routes: &NestedRoutes,
@@ -95,7 +93,7 @@ impl RouterModule {
         metadata
             .providers
             .push(NativeProvider::value(ROUTES(), "ROUTES", routes));
-        if policy != MountConflictPolicy::Reject {
+        if policy != MountConflictPolicy::default() {
             metadata.providers.push(NativeProvider::value(
                 InjectionToken::of::<MountConflictPolicy>(),
                 "RouterMountConflictPolicy",
@@ -124,6 +122,7 @@ impl RouterModule {
         token: InjectionToken,
         path: String,
     ) -> Result<(), String> {
+        let path = nest_common::internal::normalizePath(&path);
         if self.policy == MountConflictPolicy::LastWins {
             self.paths.insert(token, path);
             return Ok(());

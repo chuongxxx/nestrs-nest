@@ -45,12 +45,11 @@ impl ContextIdFactory {
         let contextId = createContextId();
         let strategy = STRATEGY.read().unwrap().clone();
         if let Some(resolver) = strategy.and_then(|strategy| strategy.attach(&contextId, request)) {
-            let _has_payload = Self::isContextIdResolverWithPayload(&resolver);
             match resolver {
-                Resolver::Function(resolve) => contextId.set_parent_resolver(Some(resolve)),
+                Resolver::Function(resolve) => contextId.set_strategy_resolver(resolve),
                 Resolver::WithPayload(resolver) => {
                     contextId.set_payload(Some(resolver.payload));
-                    contextId.set_parent_resolver(Some(resolver.resolve));
+                    contextId.set_strategy_resolver(resolver.resolve);
                 }
             }
         }
@@ -66,8 +65,5 @@ impl ContextIdFactory {
     pub fn clear_strategy() {
         let previous = STRATEGY.write().unwrap().take();
         drop(previous);
-    }
-    fn isContextIdResolverWithPayload(resolver: &Resolver) -> bool {
-        matches!(resolver, Resolver::WithPayload(_))
     }
 }

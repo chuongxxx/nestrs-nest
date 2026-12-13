@@ -13,7 +13,7 @@ use crate::{
 use std::sync::Arc;
 #[test]
 fn matching_filter_leaving_response_unanswered_falls_back_to_original_error() {
-    let mut handler = ExceptionsHandler::new(Arc::new(MemoryHttpAdapter));
+    let mut handler = ExceptionsHandler::new(Arc::new(MemoryHttpAdapter)).requireCommittedResponse();
     handler.setCustomFilters(vec![
         ExceptionFilterMetadata {
             statuses: vec![400],
@@ -35,7 +35,7 @@ fn matching_filter_leaving_response_unanswered_falls_back_to_original_error() {
 }
 #[test]
 fn answered_filter_preserved_and_rejecting_filter_redacted() {
-    let mut handler = ExceptionsHandler::new(Arc::new(MemoryHttpAdapter));
+    let mut handler = ExceptionsHandler::new(Arc::new(MemoryHttpAdapter)).requireCommittedResponse();
     handler.setCustomFilters(vec![ExceptionFilterMetadata {
         statuses: vec![],
         func: Arc::new(|_, _, res| {
@@ -147,7 +147,7 @@ fn fallback_serialization_error_is_redacted_and_returns_500() {
 
 #[test]
 fn claimed_success_without_committed_response_still_sends_original_exception() {
-    let mut handler = ExceptionsHandler::new(Arc::new(MemoryHttpAdapter));
+    let mut handler = ExceptionsHandler::new(Arc::new(MemoryHttpAdapter)).requireCommittedResponse();
     handler.setCustomFilters(vec![ExceptionFilterMetadata {
         statuses: vec![],
         func: Arc::new(|_, _, _| Box::pin(async { Ok(true) })),
@@ -165,7 +165,7 @@ fn claimed_success_without_committed_response_still_sends_original_exception() {
 #[test]
 fn exception_filter_panic_is_redacted_and_does_not_escape_boundary() {
     for synchronous in [true, false] {
-        let mut handler = ExceptionsHandler::new(Arc::new(MemoryHttpAdapter));
+        let mut handler = ExceptionsHandler::new(Arc::new(MemoryHttpAdapter)).requireCommittedResponse();
         handler.setCustomFilters(vec![ExceptionFilterMetadata {
             statuses: vec![],
             func: Arc::new(move |_, _, _| {
@@ -194,5 +194,57 @@ fn exception_filter_panic_is_redacted_and_does_not_escape_boundary() {
                 .property("message"),
             Some(HttpValue::from("Internal server error"))
         );
+    }
+}
+
+#[test]
+fn nest_filter_fallback_only_for_foreign_results() {
+    let mut handler = ExceptionsHandler::new(Arc::new(MemoryHttpAdapter));
+    for result in [Ok(true), Ok(false), Err(String::from("rejected"))] {
+        let expected = result.clone();
+        handler.setCustomFilters(vec![ExceptionFilterMetadata {
+            statuses: vec![],
+            func: Arc::new(move |_, _, _| Box::pin(std::future::ready(result.clone()))),
+        }]);
+        let response = RouterExecutionContext::emptyResponse();
+        let outcome = block_on(handler.next(
+            HttpError::new(400, "bad"),
+            Arc::new(HttpRequest::new("GET", "/")),
+            response.clone(),
+        ));
+        assert_eq!(
+            response.lock().unwrap().status,
+            (expected == Ok(false)).then_some(400)
+        );
+        assert_eq!(outcome, expected.map(|_| ()));
+    }
+}
+
+#[test]
+fn router_filters_prefer_method_then_class_then_global() {
+    let filter = |statuses, code| ExceptionFilterMetadata {
+        statuses,
+        func: Arc::new(move |_, _, res| {
+            Box::pin(async move {
+                MemoryHttpAdapter.reply(&res, None, Some(code))?;
+                Ok(true)
+            })
+        }),
+    };
+    let handler = crate::router::router_exception_filters::RouterExceptionFilters.create(
+        Arc::new(MemoryHttpAdapter),
+        &[filter(vec![], 401)],
+        &[filter(vec![400, 409], 402)],
+        &[filter(vec![409], 403)],
+    );
+    for (input, expected) in [(409, 403), (400, 402), (500, 401)] {
+        let response = RouterExecutionContext::emptyResponse();
+        block_on(handler.next(
+            HttpError::new(input, "input"),
+            Arc::new(HttpRequest::new("GET", "/")),
+            response.clone(),
+        ))
+        .unwrap();
+        assert_eq!(response.lock().unwrap().status, Some(expected));
     }
 }

@@ -4,6 +4,31 @@ use crate::{
 };
 pub use nest_common::contracts::interceptor::*;
 use std::{any::TypeId, sync::Arc};
+tokio::task_local! {
+    static ASYNC_SCOPE: Option<Instance>;
+}
+
+/// Store request-local data for an interceptor chain, including continuations
+/// polled after the original scope returns or on another runtime worker.
+pub async fn withAsyncScope<T, F>(value: Arc<T>, work: F) -> F::Output
+where
+    T: Send + Sync + 'static,
+    F: std::future::Future,
+{
+    ASYNC_SCOPE.scope(Some(value as Instance), work).await
+}
+
+pub fn currentAsyncScope<T: Send + Sync + 'static>() -> Option<Arc<T>> {
+    ASYNC_SCOPE.try_with(Clone::clone).ok()??.downcast().ok()
+}
+
+fn createAsyncScope<F: std::future::Future>(
+    work: F,
+) -> impl std::future::Future<Output = F::Output> {
+    let captured = ASYNC_SCOPE.try_with(Clone::clone).ok().flatten();
+    ASYNC_SCOPE.scope(captured, work)
+}
+
 #[derive(Default)]
 pub struct InterceptorsConsumer;
 impl InterceptorsConsumer {
@@ -48,7 +73,7 @@ impl InterceptorsConsumer {
                     let lease = Lease(tx);
                     let handler: CallHandler = Arc::new(move || {
                         let (mut expired, inner) = (rx.clone(), inner.clone());
-                        Box::pin(async move {
+                        Box::pin(createAsyncScope(async move {
                             let cancelled = async move {
                                 while !*expired.borrow_and_update() {
                                     if expired.changed().await.is_err() {
@@ -61,7 +86,7 @@ impl InterceptorsConsumer {
                                 _ = cancelled => Err("interceptor continuation expired".into()),
                                 result = async move { inner().await } => result,
                             }
-                        })
+                        }))
                     });
                     let result = crate::helpers::rethrow::invoke_callback(|| {
                         interceptor(context.clone(), handler)

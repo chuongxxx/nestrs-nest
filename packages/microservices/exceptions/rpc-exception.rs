@@ -17,17 +17,28 @@ impl RpcException {
         Self::new("Internal server error")
     }
 }
-impl fmt::Display for RpcException {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(message) = self
-            .0
+impl RpcException {
+    pub fn initMessage(&self) -> &str {
+        self.0
             .as_str()
             .or_else(|| self.0.get("message").and_then(Value::as_str))
-        {
-            formatter.write_str(message)
-        } else {
-            write!(formatter, "{}", self.0)
-        }
+            .unwrap_or("Rpc Exception")
+    }
+}
+impl fmt::Display for RpcException {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.initMessage())
     }
 }
 impl std::error::Error for RpcException {}
+#[test]
+fn exception_message_preserves_payload() {
+    let obj = serde_json::json!({"message":"bad","detail":7});
+    let error = RpcException::new(obj.clone());
+    assert_eq!(error.to_string(), "bad");
+    assert_eq!(error.getError(), &obj);
+    assert_eq!(
+        RpcException::new(serde_json::json!({"message":7})).to_string(),
+        "Rpc Exception"
+    );
+}

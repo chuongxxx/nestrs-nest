@@ -1,7 +1,7 @@
 use super::{ClientProxy, ResponseStream, client_proxy::ClientFuture};
 use crate::{
-    NatsOptions, PacketMetadata, ReadPacket, RpcException, WritePacket,
-    interfaces::nats_options::headers, transformPatternToRoute,
+    NatsOptions, PacketMetadata, ReadPacket, RpcException, interfaces::nats_options::headers,
+    transformPatternToRoute,
 };
 use async_nats::{Client, StatusCode, Subscriber};
 use futures_util::{StreamExt, stream};
@@ -169,7 +169,7 @@ async fn nextResponse(mut pending: Pending) -> Option<(Result<Value, RpcExceptio
         if message.payload.len() > pending.limit {
             continue;
         }
-        let packet = match serde_json::from_slice::<WritePacket>(&message.payload) {
+        let packet = match crate::IncomingResponseDeserializer::fromBytes(&message.payload) {
             Ok(packet) if packet.id != pending.id => continue,
             Ok(packet) => packet,
             Err(_) => {

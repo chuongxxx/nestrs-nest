@@ -33,6 +33,11 @@ fn parse_supports_native_help_and_rejects_arbitrary_expressions() {
     assert!(help.contains(".exit"));
     assert!(block_on(s.execute("get(\"bad)")).is_err());
     assert!(block_on(s.execute("get(Service())")).is_err());
+    assert!(block_on(s.execute("methods(get(KEY))")).is_ok());
+    assert!(block_on(s.execute("get($(\"KEY\"))")).is_ok());
+    assert!(block_on(s.execute("get('get(KEY)')")).is_err());
+    assert!(block_on(s.execute("get(.exit())")).is_err());
+    assert!(block_on(s.execute("get(KEY)")).is_ok());
     assert!(block_on(s.execute("get(Service,)")).is_err());
     block_on(s.close()).unwrap();
 }

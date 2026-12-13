@@ -9,7 +9,6 @@ use crate::{
     injector::instance_wrapper::ContextId,
     router::{
         interfaces::{
-            exceptions_filter_interface::ExceptionFilterMetadata,
             resolved_route_interface::ResolvedRoute,
             route_path_metadata_interface::RoutePathMetadata,
         },
@@ -30,6 +29,7 @@ pub struct RoutesResolver {
     explorer: RouterExplorer,
     routes: RwLock<Arc<[ResolvedRoute]>>,
     notFoundFallbacks: RwLock<Vec<super::router_proxy::RouterProxyCallback>>,
+    mountedFallbacks: RwLock<Vec<(String, super::router_proxy::RouterProxyCallback)>>,
     notFoundHandler: RwLock<Option<super::router_proxy::RouterProxyCallback>>,
     errorHandler: RwLock<Option<super::router_proxy::RouterExceptionCallback>>,
     exceptionLogger: Option<crate::errors::exception_handler::LogSink>,
@@ -42,6 +42,7 @@ impl RoutesResolver {
             explorer: RouterExplorer::new(config),
             routes: RwLock::new(Arc::from([])),
             notFoundFallbacks: RwLock::new(Vec::new()),
+            mountedFallbacks: RwLock::new(Vec::new()),
             notFoundHandler: RwLock::new(None),
             errorHandler: RwLock::new(None),
             exceptionLogger: None,
@@ -139,6 +140,8 @@ impl RoutesResolver {
     ) -> Result<(Vec<ResolvedRoute>, HttpRouterHooks), String> {
         let explorer = RouterExplorer::new(self.config.clone());
         let global_prefix = self.config.getGlobalPrefix();
+        RouterExceptionFilters::new(&self.config, self.exceptionLogger.as_ref())
+            .warnAboutScopedGlobalFilters();
         let routes = self.discoverModuleRoutes(container, &explorer, &global_prefix)?;
         let not_found = Arc::downgrade(self);
         let on_error = not_found.clone();
@@ -234,7 +237,7 @@ impl RoutesResolver {
                     controllerVersion: descriptor.version.clone(),
                     ..Default::default()
                 };
-                let discovered = explorer.explore(&methods, &path)?;
+                let mut discovered = explorer.explore(&methods, &path)?;
                 let controller_version = versioning.as_ref().and_then(|(_, default)| {
                     path.controllerVersion.as_deref().or(default.as_deref())
                 });
@@ -247,27 +250,16 @@ impl RoutesResolver {
                     versioning.is_some(),
                     &methods,
                 );
-                let hosts: Vec<Option<String>> = if descriptor.hosts.is_empty() {
-                    vec![descriptor.host.clone()]
-                } else {
-                    let mut seen = std::collections::HashSet::new();
-                    descriptor
-                        .hosts
-                        .iter()
-                        .filter(|h| seen.insert((*h).clone()))
-                        .cloned()
-                        .map(Some)
-                        .collect()
-                };
-                let mut discovered = hosts
-                    .into_iter()
-                    .flat_map(|host| {
-                        discovered.iter().cloned().map(move |mut route| {
-                            route.host = host.clone();
-                            route
-                        })
-                    })
-                    .collect::<Vec<_>>();
+                for route in &mut discovered {
+                    if descriptor.hosts.is_empty() {
+                        route.host = descriptor.host.clone();
+                    } else {
+                        if route.hostMatcher.is_some() {
+                            return Err("controller declares both host list and host matcher".into());
+                        }
+                        *route = route.clone().withHosts(descriptor.hosts.clone())?;
+                    }
+                }
                 let wrapper = module
                     .controllers()
                     .into_iter()
@@ -297,7 +289,16 @@ impl RoutesResolver {
                                         )
                                     }),
                                 ),
-                                ("host".into(), route.host.clone().map_or(V::Null, V::String)),
+                                (
+                                    "host".into(),
+                                    if route.hostList.is_some() {
+                                        V::Array(
+                                            route.hosts().map(|h| V::String(h.into())).collect(),
+                                        )
+                                    } else {
+                                        route.host.clone().map_or(V::Null, V::String)
+                                    },
+                                ),
                                 (
                                     "methodVersion".into(),
                                     route.methodVersion.as_ref().map_or(V::Null, |v| {
@@ -332,7 +333,7 @@ impl RoutesResolver {
                                     route.method,
                                     route.path,
                                     route.version,
-                                    route.host
+                                    route.hosts().collect::<Vec<_>>()
                                 )),
                                 kind: "http-endpoint".into(),
                                 methodName: route.methodName.clone(),
@@ -400,7 +401,7 @@ impl RoutesResolver {
         &self,
         request: &mut HttpRequest,
     ) -> Result<Option<ResolvedRoute>, HttpError> {
-        let versioning = self.config.getVersioning();
+        let versioning = self.config.getVersioningOptions();
         self.resolveRouteWithVersioning(request, versioning.as_ref())
     }
     pub(crate) fn resolveRouteWithVersioning(
@@ -422,7 +423,8 @@ impl RoutesResolver {
         start: usize,
     ) -> Result<(Option<ResolvedRoute>, usize), HttpError> {
         let hostname = self.adapter.getRequestHostname(request);
-        let caseSensitive = self.adapter.getRouteMatchingOptions().caseSensitive;
+        let matching_options = self.adapter.getRouteMatchingOptions();
+        let path = crate::middleware::utils::routePath(&request.path, matching_options);
         let pathOptions = self.adapter.getSecurityRouteMatchingOptions();
         // A platform with an intrinsic specificity router publishes routes in
         // declaration order. Core dispatch must apply equivalent precedence.
@@ -465,6 +467,7 @@ impl RoutesResolver {
         });
         // Explicit HEAD precedes GET fallback regardless of declaration order.
         let mut ordinal = 0usize;
+        let mut too_long = false;
         for fallback in [false, true] {
             if fallback && request.method != "HEAD" {
                 break;
@@ -501,22 +504,31 @@ impl RoutesResolver {
                 else {
                     continue;
                 };
-                if let Some(params) = route
-                    .pattern
-                    .matchesWithOptions(
-                        &request.path,
-                        caseSensitive,
+                let matched = route.pattern.matchesWithOptions(
+                        path,
+                        matching_options.caseSensitive
+                            || (matching_options.caseSensitiveParamSuffix
+                                && route.pattern.hasCasedTextAfterParam()),
                         pathOptions.ignoreTrailingSlash,
                         pathOptions.maxParamLength,
                     )
-                    .map_err(|e| HttpError::new(400, e))?
-                {
+                    .map_err(|e| HttpError::new(400, e))?;
+                if let Some(params) = matched {
                     request.params = params;
                     request.hosts = hosts;
                     return Ok((Some(route.clone()), ordinal));
                 }
+                // A later route (notably a wildcard) may still accept the target.
+                if !too_long && pathOptions.maxParamLength.is_some_and(|n| path.len() > n) {
+                    too_long = route.pattern.matchesWithOptions(path,
+                        matching_options.caseSensitive || (matching_options.caseSensitiveParamSuffix
+                            && route.pattern.hasCasedTextAfterParam()),
+                        pathOptions.ignoreTrailingSlash, None)
+                        .map_err(|e| HttpError::new(400, e))?.is_some();
+                }
             }
         }
+        if too_long { return Err(HttpError::new(414, "URI Too Long")); }
         Ok((None, ordinal))
     }
     fn customVersionRank(route: &ResolvedRoute, requested: &[String]) -> usize {
@@ -542,6 +554,23 @@ impl RoutesResolver {
     pub(crate) fn addNotFoundFallback(&self, fallback: super::router_proxy::RouterProxyCallback) {
         self.notFoundFallbacks.write().unwrap().push(fallback);
     }
+    pub(crate) fn setMountedFallback(
+        &self,
+        prefix: String,
+        handler: Option<super::router_proxy::RouterProxyCallback>,
+    ) {
+        let mut mounts = self.mountedFallbacks.write().unwrap();
+        let old = mounts
+            .iter()
+            .position(|(key, _)| *key == prefix)
+            .map(|index| mounts.remove(index));
+        if let Some(handler) = handler {
+            mounts.push((prefix, handler));
+            mounts.sort_by_key(|(key, _)| std::cmp::Reverse(key.len()));
+        }
+        drop(mounts);
+        drop(old);
+    }
     pub fn setNotFoundHandler(&self, handler: Option<super::router_proxy::RouterProxyCallback>) {
         let old = std::mem::replace(&mut *self.notFoundHandler.write().unwrap(), handler);
         drop(old);
@@ -558,7 +587,14 @@ impl RoutesResolver {
         if self.adapter.isHeadersSent(&response) {
             return Ok(());
         }
-        let fallbacks = self.notFoundFallbacks.read().unwrap().clone();
+        let mut fallbacks = self.notFoundFallbacks.read().unwrap().clone();
+        fallbacks.extend(
+            self.mountedFallbacks
+                .read()
+                .unwrap()
+                .iter()
+                .map(|(_, f)| f.clone()),
+        );
         for fallback in fallbacks {
             crate::helpers::rethrow::invoke_callback(|| {
                 fallback(request.clone(), response.clone())
@@ -650,60 +686,42 @@ impl RoutesResolver {
                 .await
                 .map_err(HttpError::Unknown)?;
         }
-        let mut metadata = (*route.handler).clone();
+        let mut metadata = (*RouterExecutionContext::getMetadata(&route)).clone();
         RouterExecutionContext::bindEnhancers(&mut metadata, &context)
             .map_err(HttpError::Unknown)?;
-        fn merge<T: Clone + Send + Sync + 'static>(
-            global: Vec<crate::injector::instance_wrapper::Instance>,
-            local: Vec<T>,
-        ) -> Result<Vec<T>, HttpError> {
-            let mut result = vec![];
-            for value in global {
-                result.push(
-                    (*value
-                        .downcast::<T>()
-                        .map_err(|_| HttpError::Unknown("global enhancer type mismatch".into()))?)
-                    .clone(),
-                );
-            }
-            result.extend(local);
-            Ok(result)
-        }
-        use crate::constants::EnhancerSubtype as K;
-        metadata.guards = merge(
-            self.globalWithScoped(self.config.getGlobalGuards(), K::Guard, &context)
-                .await?,
-            metadata.guards,
-        )?;
-        metadata.pipes = merge(
-            self.globalWithScoped(self.config.getGlobalPipes(), K::Pipe, &context)
-                .await?,
-            metadata.pipes,
-        )?;
-        metadata.interceptors = merge(
-            self.globalWithScoped(
-                self.config.getGlobalInterceptors(),
-                K::Interceptor,
-                &context,
-            )
-            .await?,
-            metadata.interceptors,
-        )?;
+        use crate::guards::guards_context_creator::GuardsContextCreator;
+        use crate::interceptors::interceptors_context_creator::InterceptorsContextCreator;
+        use crate::pipes::pipes_context_creator::PipesContextCreator;
+        let mut guards = GuardsContextCreator
+            .getGlobalMetadataInContext(&self.config, &context, true)
+            .await
+            .map_err(HttpError::Unknown)?;
+        guards.append(&mut metadata.guards);
+        metadata.guards = guards;
+        let mut pipes = PipesContextCreator
+            .getGlobalMetadataInContext(&self.config, &context, true)
+            .await
+            .map_err(HttpError::Unknown)?;
+        pipes.append(&mut metadata.pipes);
+        metadata.pipes = pipes;
+        crate::helpers::context_utils::ContextUtils::warnOnMissingParamtypes(
+            &metadata,
+            route
+                .instanceWrapper
+                .as_ref()
+                .map(|wrapper| wrapper.name.as_str())
+                .unwrap_or("Controller"),
+        );
+        let mut interceptors = InterceptorsContextCreator
+            .getGlobalMetadataInContext(&self.config, &context, true)
+            .await
+            .map_err(HttpError::Unknown)?;
+        interceptors.append(&mut metadata.interceptors);
+        metadata.interceptors = interceptors;
         RouterExecutionContext::new(self.adapter.clone())
             .withConfig(self.config.clone())
             .createWithContinuation(Arc::new(metadata), request, response, context)
             .await
-    }
-    async fn globalWithScoped(
-        &self,
-        mut global: Vec<crate::injector::instance_wrapper::Instance>,
-        kind: crate::constants::EnhancerSubtype,
-        context: &ContextId,
-    ) -> Result<Vec<crate::injector::instance_wrapper::Instance>, HttpError> {
-        for binding in self.config.getScopedApplicationEnhancers(kind) {
-            global.push(binding.resolve(context).await.map_err(HttpError::Unknown)?);
-        }
-        Ok(global)
     }
     pub async fn registerExceptionHandler(
         &self,
@@ -791,49 +809,8 @@ impl RoutesResolver {
             }
             filters = slots.into_iter().flatten().collect();
         }
-        let mut raw_global = self.config.getGlobalFilters();
-        if let (Some(_), Some(context)) = (route, context) {
-            for binding in self
-                .config
-                .getScopedApplicationEnhancers(crate::constants::EnhancerSubtype::Filter)
-            {
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    binding.getInitialized(context)
-                })) {
-                    Ok(Ok(Some(filter))) => raw_global.push(filter),
-                    Ok(Ok(None)) => {}
-                    Ok(Err(failure)) => {
-                        HttpError::Unknown(failure).logUnhandled(self.exceptionLogger.as_ref())
-                    }
-                    Err(_) => HttpError::Unknown("scoped filter lookup panicked".into())
-                        .logUnhandled(self.exceptionLogger.as_ref()),
-                }
-            }
-        } else if self.config.takeScopedFilterWarning() {
-            let warning = "[RouterExceptionFilters] Scoped global exception filters are not applied outside controllers; register an unscoped global filter for middleware, body parsing and unknown routes.";
-            if let Some(logger) = &self.exceptionLogger {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| logger(warning)));
-            } else {
-                eprintln!("{warning}");
-            }
-        }
-        let mut global = Vec::new();
-        for value in raw_global {
-            if let Some(filter) = value.downcast_ref::<SelectedExceptionFilter>() {
-                global.push(filter.clone());
-            } else if let Some(filter) = value.downcast_ref::<ExceptionFilterMetadata>() {
-                global.push(filter.clone().into());
-            } else if !value
-                .is::<crate::exceptions::external_exceptions_handler::ExternalFilterMetadata>()
-                && !value
-                    .is::<crate::exceptions::external_exceptions_handler::SelectedExternalFilter>()
-            {
-                eprintln!(
-                    "{}",
-                    crate::errors::messages::INVALID_FILTER_MESSAGE("APP_FILTER")
-                );
-            }
-        }
+        let registry = RouterExceptionFilters::new(&self.config, self.exceptionLogger.as_ref());
+        let mut global = registry.getGlobalMetadata(route.and(context));
         global.append(&mut filters);
         RouterExceptionFilters
             .createSelected(self.adapter.clone(), &global, self.exceptionLogger.clone())

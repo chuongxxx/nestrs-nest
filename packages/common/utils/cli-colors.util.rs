@@ -3,11 +3,16 @@ pub fn isColorAllowed() -> bool {
 }
 pub fn colorIfAllowed(text: &str, code: u8) -> String {
     if isColorAllowed() {
-        format!("\x1b[{code}m{text}\x1b[0m")
+        let reset = if code == 1 { 0 } else { 39 };
+        format!("\x1b[{code}m{text}\x1b[{reset}m")
     } else {
         text.to_owned()
     }
 }
 pub fn yellow(text: &str) -> String {
-    colorIfAllowed(text, 33)
+    if isColorAllowed() {
+        format!("\x1b[38;5;3m{text}\x1b[39m")
+    } else {
+        text.to_owned()
+    }
 }

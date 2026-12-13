@@ -81,6 +81,7 @@ fn lifecycle_module_and_dependency_order_and_shutdown_single_flight() {
             "boot:root"
         ]
     );
+    app.useSingleShutdown().unwrap();
     std::thread::scope(|scope| {
         for _ in 0..8 {
             scope.spawn(|| block_on(app.close(Some("SIGTERM".into()))).unwrap());
@@ -116,7 +117,7 @@ fn preview_does_not_construct_user_factory() {
             |_| -> Result<Instance, String> { panic!("preview should not construct user factory") },
         )),
     );
-    let mut options = NestFactoryOptions::default();
+    let mut options = NestFactoryOptions::embedded();
     options.context.preview = true;
     let app = block_on(NestFactory::createApplicationContext(
         &ModuleDefinition::static_module(root),
@@ -151,16 +152,24 @@ fn logger_buffer_flushes_to_override_and_is_app_local() {
     assert!(previous.lock().unwrap().is_empty());
     let captured = Arc::new(Mutex::new(Vec::<String>::new()));
     let sink = captured.clone();
-    first.useLogger(Some(Arc::new(move |msg| {
+    first.useLocalLogger(Some(Arc::new(move |msg| {
         sink.lock().unwrap().push(msg.to_owned())
     })));
     let messages = captured.lock().unwrap().clone();
-    assert_eq!(messages.len(), 3);
+    assert_eq!(messages.len(), 6);
     assert!(messages[0].contains("Starting Nest"));
     assert_eq!(messages[1], "Root dependencies initialized");
-    assert!(messages[2].contains("PREVIEW"));
+    assert_eq!(
+        &messages[2..],
+        &[
+            "[WARN] ------------------------------------------------",
+            "[WARN] Application is running in the PREVIEW mode!",
+            "[WARN] Providers/controllers will not be instantiated.",
+            "[WARN] ------------------------------------------------",
+        ]
+    );
     first.flushLogs();
-    assert_eq!(captured.lock().unwrap().len(), 3);
+    assert_eq!(captured.lock().unwrap().len(), 6);
     assert!(previous.lock().unwrap().is_empty());
     second.flushLogs();
     assert_eq!(*previous.lock().unwrap(), messages);
@@ -183,7 +192,7 @@ fn logger_flushes_failed_bootstrap_before_context_is_returned() {
     );
     let captured = Arc::new(Mutex::new(Vec::<String>::new()));
     let sink = captured.clone();
-    let mut options = NestFactoryOptions::default();
+    let mut options = NestFactoryOptions::embedded();
     options.context.logger = LoggerOptions {
         sink: Some(Arc::new(move |msg| {
             sink.lock().unwrap().push(msg.to_owned())
@@ -285,4 +294,154 @@ fn factory_tears_down_constructed_resources_when_init_hook_fails() {
         *log.lock().unwrap(),
         ["destroy:root", "before:root", "shutdown:root"]
     );
+}
+
+#[test]
+fn factory_accepts_metadata_and_awaits_async_root_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut root = ModuleMetadata::new::<Root>("AppModule");
+    root.providers.push(NativeProvider::value(
+        "answer".into(),
+        "answer",
+        Arc::new(42u32),
+    ));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let direct = block_on(NestFactory::createApplicationContext(
+        root.clone(),
+        Default::default(),
+    ))
+    .unwrap();
+    let deferred = block_on(NestFactory::createApplicationContext(
+        async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, String>(root)
+        },
+        Default::default(),
+    ))
+    .unwrap();
+    for app in [direct, deferred] {
+        let value = app
+            .get(&InjectionToken::named("answer"), None)
+            .unwrap()
+            .one()
+            .unwrap();
+        assert_eq!(*value.downcast::<u32>().unwrap(), 42);
+        block_on(app.close(None)).unwrap();
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn nest_shutdown_logs_hook_errors_stops_on_dispose_and_restarts() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    assert!(NestFactoryOptions::standalone().abortOnError);
+    assert!(NestFactoryOptions::default().abortOnError);
+    assert!(!NestFactoryOptions::embedded().abortOnError);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut root = ModuleMetadata::new::<Root>("Root");
+    let mut hooks = lifecycle(&log, "root");
+    let first = AtomicBool::new(true);
+    hooks.onModuleDestroy = Some(Arc::new(move |_, _| {
+        let fail = first.swap(false, Ordering::SeqCst);
+        Box::pin(async move { if fail { Err("stop".into()) } else { Ok(()) } })
+    }));
+    root.module = root.module.with_lifecycle(hooks);
+    let app = block_on(NestFactory::createApplicationContext(
+        root,
+        Default::default(),
+    ))
+    .unwrap();
+    log.lock().unwrap().clear();
+    block_on(app.close(None)).unwrap();
+    assert_eq!(*log.lock().unwrap(), ["before:root", "shutdown:root"]);
+    log.lock().unwrap().clear();
+    let result = block_on(app.closeWithDisposer(None, || async { Err("dispose".into()) }));
+    assert_eq!(result, Err("dispose".into()));
+    assert_eq!(*log.lock().unwrap(), ["before:root"]);
+    log.lock().unwrap().clear();
+    for signal in ["A", "B"] {
+        block_on(app.close(Some(signal.into()))).unwrap();
+    }
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            "before:root:A",
+            "shutdown:root:A",
+            "before:root:B",
+            "shutdown:root:B"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn manual_close_does_not_invoke_signal_exit_callback() {
+    use crate::hooks::shutdown_signals::ShutdownSignal;
+    let app = NestFactory::createApplicationContext(
+        ModuleMetadata::new::<Root>("Root"),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let join = app
+        .enableShutdownHooksWithExit(&[ShutdownSignal::Interrupt], move |code| {
+            let _ = sender.send(code);
+        })
+        .unwrap();
+    app.close(None).await.unwrap();
+    join.await.unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), receiver)
+            .await
+            .unwrap()
+            .is_err()
+    );
+}
+
+#[test]
+fn automatic_shutdown_and_factory_abort_are_process_local() {
+    use crate::hooks::shutdown_signals::terminate_after_shutdown;
+    const FLAG: &str = "NESTRS_TEST_CHILD_EXIT_MODE";
+    if let Ok(mode) = std::env::var(FLAG) {
+        match mode.as_str() {
+            "signal" => terminate_after_shutdown("SIGINT", Ok(())),
+            "error" => terminate_after_shutdown("SIGINT", Err("dispose failed".into())),
+            "abort" => {
+                let mut root = ModuleMetadata::new::<Root>("Root");
+                root.providers.push(NativeProvider::new(ProviderRegistration::class::<Child>(
+                    "broken", Scope::DEFAULT, None
+                )).with_constructor(NativeConstructor::sync(
+                    vec![DependencySpec::required(InjectionToken::named("missing"))],
+                    |_| unreachable!(),
+                )));
+                eprintln!("starting invalid module");
+                let _ = block_on(NestFactory::createApplicationContext(root, Default::default()));
+            }
+            _ => unreachable!(),
+        }
+        panic!("shutdown must terminate the child");
+    }
+    for mode in ["signal", "error", "abort"] {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["automatic_shutdown_and_factory_abort_are_process_local", "--nocapture"])
+            .env(FLAG, mode)
+            .output().unwrap();
+        let log = String::from_utf8_lossy(&child.stderr);
+        match mode {
+            "error" => assert_eq!(child.status.code(), Some(1), "{log}"),
+            "signal" => {
+                #[cfg(windows)]
+                assert_eq!(child.status.code(), Some(1), "{log}");
+                #[cfg(unix)]
+                assert_eq!(std::os::unix::process::ExitStatusExt::signal(&child.status), Some(libc::SIGINT));
+            }
+            _ => {
+                assert!(log.contains("starting invalid module"), "{log}");
+                assert!(!child.status.success() && child.status.code() != Some(101), "{log}");
+                #[cfg(unix)]
+                assert_eq!(std::os::unix::process::ExitStatusExt::signal(&child.status), Some(libc::SIGABRT));
+            }
+        }
+    }
 }

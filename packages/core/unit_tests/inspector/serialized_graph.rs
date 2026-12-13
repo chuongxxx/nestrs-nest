@@ -186,9 +186,23 @@ fn graph_serialization_normalizes_nonfinite_diagnostic_metadata() {
         "a",
     );
     let serialized = g.toString();
-    assert!(serialized.contains("\"metrics\":[null,null,1]"));
+    let parsed: serde_json::Value = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(parsed["entrypoints"]["a"][0]["metadata"]["metrics"], serde_json::json!([null, null, 1]));
+    assert!(parsed.get("metadata").is_none());
     assert!(!serialized.contains("NaN"));
     assert!(
         matches!(g.toJSON().entrypoints["a"][0].metadata.property("metrics"),Some(V::Array(v)) if matches!(v[0],V::Number(n) if n.is_nan()))
     );
+}
+
+#[test]
+fn edge_identity_uses_serialized_fields_and_preserves_explicit_ids() {
+    let left = SerializedGraph::new();
+    let right = SerializedGraph::new();
+    let a = left.insertEdge(edge());
+    assert_eq!(a.id, right.insertEdge(edge()).id);
+    let mut custom = edge();
+    custom.id = "external-id".into();
+    assert_eq!(left.insertEdge(custom).id, "external-id");
+    assert_eq!(left.toJSON().edges.len(), 2);
 }

@@ -32,6 +32,7 @@ pub struct IoAdapterOptions {
     pub allowedOrigins: Option<Vec<String>>,
     pub maxPayloadBytes: u64,
     pub maxBufferSize: usize,
+    pub maxConcurrentMessages: usize,
 }
 impl Default for IoAdapterOptions {
     fn default() -> Self {
@@ -40,6 +41,7 @@ impl Default for IoAdapterOptions {
             allowedOrigins: None,
             maxPayloadBytes: 1024 * 1024,
             maxBufferSize: 128,
+            maxConcurrentMessages: 1000,
         }
     }
 }
@@ -77,6 +79,7 @@ impl IoAdapter {
     fn attach(&self, config: &Arc<ApplicationConfig>) -> Result<(), String> {
         if self.options.maxPayloadBytes == 0
             || self.options.maxBufferSize == 0
+            || self.options.maxConcurrentMessages == 0
             || self.options.maxBufferSize > tokio::sync::Semaphore::MAX_PERMITS
         {
             return Err("invalid Socket.IO payload or buffer limit".into());
@@ -100,9 +103,16 @@ impl IoAdapter {
             let accepting = self.accepting.clone();
             let attachment = Arc::downgrade(&self.attachment);
             let capacity = self.options.maxBufferSize;
+            let concurrency = self.options.maxConcurrentMessages;
             io.ns(namespace, move |socket: SocketRef| {
                 if accepting.load(Ordering::Acquire) {
-                    attachSocket(socket, gateways.clone(), attachment.clone(), capacity);
+                    attachSocket(
+                        socket,
+                        gateways.clone(),
+                        attachment.clone(),
+                        capacity,
+                        concurrency,
+                    );
                 } else {
                     let _ = socket.disconnect();
                 }
@@ -172,10 +182,13 @@ impl NativeWebSocketAdapter for IoAdapter {
     }
     fn register(
         &self,
-        _: NestApplicationContext,
+        app: NestApplicationContext,
         config: Arc<ApplicationConfig>,
         _: Arc<dyn AbstractHttpAdapter>,
     ) -> StreamFuture {
+        if let Err(err) = self.gateways.discover(&app) {
+            return Box::pin(async move { Err(err) });
+        }
         let result = self.attach(&config);
         Box::pin(async move { result })
     }
@@ -201,6 +214,7 @@ fn attachSocket(
     controller: Arc<WebSocketsController>,
     attachment: Weak<Mutex<Option<Attachment>>>,
     capacity: usize,
+    concurrency: usize,
 ) {
     let namespace = socket.ns().to_owned();
     let id = socket.id;
@@ -238,7 +252,7 @@ fn attachSocket(
                     return;
                 };
                 if sender.try_send((name.clone(), data, ack)).is_err() {
-                    let _ = socket.emit("exception", &"Socket.IO event queue is full");
+                    let _ = socket.disconnect();
                 }
             },
         );
@@ -249,6 +263,7 @@ fn attachSocket(
     });
     tokio::spawn(async move {
         if socket.connected() {
+            let mut jobs = tokio::task::JoinSet::new();
             let serve = async {
                 let exceptions = BaseWsExceptionFilter::default();
                 if let Err(error) = controller.handleConnection(client.clone()).await {
@@ -257,30 +272,55 @@ fn attachSocket(
                     let _ = socket.clone().disconnect();
                     return;
                 }
-                while let Some((event, data, ack)) = messages.recv().await {
-                    match controller
-                        .handleMessage(&event, data.clone(), client.clone())
-                        .await
-                    {
-                        Ok(GatewayReply::None | GatewayReply::Value(Value::Null)) => {}
-                        Ok(GatewayReply::Value(value)) => {
-                            let _ = ack.send(&value);
-                        }
-                        Ok(GatewayReply::Event(event)) => {
-                            let _ = socket.emit(&event.event, &event.data);
-                        }
-                        Err(error) => {
-                            let exception = exceptions.handleError(&error, Some((&event, &data)));
-                            let _ = socket.emit(&exception.event, &exception.data);
-                        }
+                loop {
+                    while jobs.try_join_next().is_some() {}
+                    if jobs.len() >= concurrency {
+                        jobs.join_next().await;
+                        continue;
                     }
+                    let Some((event, data, ack)) = messages.recv().await else {
+                        break;
+                    };
+                    let (socket, controller, client) =
+                        (socket.clone(), controller.clone(), client.clone());
+                    jobs.spawn(async move {
+                        let exceptions = BaseWsExceptionFilter::default();
+                        match controller
+                            .handleMessage(&event, data.clone(), client.clone())
+                            .await
+                        {
+                            Ok(GatewayReply::None | GatewayReply::Value(Value::Null)) => {}
+                            Ok(GatewayReply::Value(value)) => {
+                                if let Some(name) = value
+                                    .get("event")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    let _ = socket
+                                        .emit(name, value.get("data").unwrap_or(&Value::Null));
+                                } else {
+                                    let _ = ack.send(&value);
+                                }
+                            }
+                            Ok(GatewayReply::Event(event)) => {
+                                let _ = socket.emit(&event.event, &event.data);
+                            }
+                            Err(error) => {
+                                let _ = exceptions
+                                    .catch(&client, &error, Some((&event, &data)))
+                                    .await;
+                            }
+                        }
+                    });
                 }
+                while jobs.join_next().await.is_some() {}
             };
             tokio::select! {
                 biased;
                 _ = disconnect.changed() => {},
                 _ = serve => {},
             }
+            jobs.shutdown().await;
         }
         drop(messages);
         controller.handleDisconnect(client).await;

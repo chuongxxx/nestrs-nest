@@ -6,9 +6,13 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::ThreadId;
+use futures_util::future::{BoxFuture, FutureExt, Shared};
+use std::future::Future;
 
+pub type EnhancerAdapter = fn(Instance) -> Result<Instance, String>;
 #[derive(Clone)]
 pub struct NativeProvider {
+    pub enhancer_adapter: Option<EnhancerAdapter>,
     pub registration: ProviderRegistration,
     pub constructor: Option<NativeConstructor>,
     pub lifecycle: crate::hooks::NativeLifecycle,
@@ -21,8 +25,60 @@ pub struct NativeProvider {
     pub enhancer_references: Vec<NativeEnhancerReference>,
 }
 impl NativeProvider {
+    /// Generated only for structs whose dependencies are all property setters.
+    /// The factory is the whole constructor, so it must run once per host.
+    #[doc(hidden)]
+    pub fn withPropertyPrototype<T: Send + Sync + 'static>(mut self, allocate: fn() -> T) -> Self {
+        use crate::injector::instance_wrapper::Metatype;
+        if let Provider::Class { metatype: Metatype::Class { type_id, prototype }, .. } =
+            &mut self.registration.provider
+        {
+            assert_eq!(*type_id, std::any::TypeId::of::<T>());
+            *prototype = Some(Arc::new(move || Arc::new(allocate())));
+            self.metadata.push(NativeMetadataEntry {
+                key: "nest:property_prototype".into(),
+                method: None,
+                value: nest_common::MetadataValue::Bool(true),
+            });
+        }
+        self
+    }
+    /// Keep a sized Arc inside Any so decorators can substitute a different
+    /// implementation of the same (possibly unsized) service contract.
+    pub fn contract<T: ?Sized + Send + Sync + 'static>(value: Arc<T>) -> Self {
+        Self::new(ProviderRegistration::custom(
+            InjectionToken::reflected::<T>(),
+            std::any::type_name::<T>(),
+            Provider::Value(Arc::new(value)),
+        ))
+    }
+    /// A custom class descriptor keeps its constructor, metadata and lifecycle;
+    /// only its lookup token changes. Scanner owns repeated APP_* registrations.
+    pub fn with_token(mut self, token: impl Into<InjectionToken>) -> Self {
+        self.registration.token = token.into();
+        self.registration.custom = true;
+        self
+    }
+    /// Descriptor overrides take precedence over the class decorator, including
+    /// when the scanner chooses the collection for an APP_* registration.
+    pub fn with_class_options(mut self, scope: Option<Scope>, durable: Option<bool>) -> Self {
+        let registration = &mut self.registration;
+        if let Provider::Class {
+            scope: class_scope,
+            durable: class_durable,
+            ..
+        } = &mut registration.provider
+        {
+            registration.scope = scope.unwrap_or(registration.scope);
+            registration.durable = durable.or(registration.durable);
+            *class_scope = registration.scope;
+            *class_durable = registration.durable;
+        }
+        self
+    }
     pub fn new(registration: ProviderRegistration) -> Self {
         Self {
+            enhancer_adapter: None,
             registration,
             constructor: None,
             lifecycle: Default::default(),
@@ -135,6 +191,47 @@ impl NativeProvider {
             Provider::Value(value),
         ))
     }
+    pub fn global_guard<T: crate::helpers::context_utils::CanActivate>() -> Self {
+        let mut provider = T::provider().with_token(crate::APP_GUARD);
+        provider.enhancer_adapter = Some(|instance| {
+            let guard = instance.downcast::<T>().map_err(|_| "APP_GUARD instance mismatch")?;
+            let f: nest_common::contracts::guard::Guard = Arc::new(move |ctx| guard.clone().canActivate(ctx));
+            Ok(Arc::new(f))
+        });
+        provider
+    }
+    pub fn global_interceptor<T: crate::helpers::context_utils::InterceptorClass>() -> Self {
+        let mut provider = T::provider().with_token(crate::APP_INTERCEPTOR);
+        provider.enhancer_adapter = Some(|instance| {
+            let class = instance.downcast::<T>().map_err(|_| "APP_INTERCEPTOR instance mismatch")?;
+            let f: nest_common::contracts::interceptor::NestInterceptor =
+                Arc::new(move |ctx, next| class.clone().intercept(ctx, next));
+            Ok(Arc::new(f))
+        });
+        provider
+    }
+    pub fn global_pipe<T: crate::helpers::context_utils::PipeTransformClass>() -> Self {
+        let mut provider = T::provider().with_token(crate::APP_PIPE);
+        provider.enhancer_adapter = Some(|instance| {
+            let class = instance.downcast::<T>().map_err(|_| "APP_PIPE instance mismatch")?;
+            let f: nest_common::contracts::pipe::PipeTransform =
+                Arc::new(move |value, meta| class.clone().transform(value, meta));
+            Ok(Arc::new(f))
+        });
+        provider
+    }
+    pub fn global_filter<T: crate::helpers::context_utils::ExceptionFilterClass>() -> Self {
+        use nest_common::contracts::exception_filter::{ExceptionFilterSelector, SelectedExceptionFilter};
+        let mut provider = T::provider().with_token(crate::APP_FILTER);
+        provider.enhancer_adapter = Some(|instance| {
+            let class = instance.downcast::<T>().map_err(|_| "APP_FILTER instance mismatch")?;
+            Ok(Arc::new(SelectedExceptionFilter {
+                selector: ExceptionFilterSelector { statuses: T::statuses(), types: T::exceptionTypes() },
+                func: Arc::new(move |err, req, res| class.clone().catch(err, req, res)),
+            }))
+        });
+        provider
+    }
 }
 /// Rust compile-time reflection contracts. Both macros and hand-written registration
 /// use these same descriptors; no global mutable metadata registry is needed.
@@ -191,19 +288,48 @@ pub struct ModuleMetadata {
     pub global: bool,
     pub modulePath: Vec<String>,
     /// Optional compile-time registration of NestModule::configure.
+    pub asyncMiddlewareConfigurer: Option<crate::middleware::builder::AsyncMiddlewareConfigurer>,
     pub middlewareConfigurer: Option<crate::middleware::builder::MiddlewareConfigurer>,
     /// Explicit canonical data for the deep-hash strategy. A closure cannot be serialized.
     pub dynamicFingerprint: Option<String>,
     pub dynamicIdentity: u64,
 }
 static IDENTITY: AtomicU64 = AtomicU64::new(1);
+pub type AsyncModuleOptions<T> =
+    nest_common::ConfigurableModuleAsyncOptions<T, ModuleDefinition>;
 impl ModuleMetadata {
+    /// Use the same imports, injection and factory path as configurable modules.
+    pub fn registerAsync<T: Send + Sync + 'static>(
+        self,
+        token: InjectionToken,
+        options: AsyncModuleOptions<T>,
+    ) -> ModuleDefinition {
+        nest_common::ConfigurableModuleBuilder::<T>::new(
+            self,
+            nest_common::ConfigurableModuleBuilderOptions {
+                optionsInjectionToken: Some(token),
+                ..Default::default()
+            },
+        ).build().ConfigurableModuleClass.registerAsync(options)
+    }
     pub fn withMiddleware<T: crate::middleware::builder::NestModule>(mut self) -> Self {
+        self.asyncMiddlewareConfigurer = None;
         self.middlewareConfigurer = Some(|instance, consumer, module| {
             let instance = instance
                 .downcast::<T>()
                 .map_err(|_| "module middleware configurer type mismatch".to_owned())?;
             instance.configure(consumer, module)
+        });
+        self
+    }
+    pub fn withAsyncMiddleware<T: crate::middleware::builder::AsyncNestModule>(mut self) -> Self {
+        self.middlewareConfigurer = None;
+        self.asyncMiddlewareConfigurer = Some(|instance, consumer, module| {
+            Box::pin(async move {
+                let module_instance = instance.downcast::<T>()
+                    .map_err(|_| "async middleware configurer type mismatch".to_owned())?;
+                module_instance.configure(consumer, module).await
+            })
         });
         self
     }
@@ -230,6 +356,7 @@ impl ModuleMetadata {
             global: false,
             modulePath: Vec::new(),
             middlewareConfigurer: None,
+            asyncMiddlewareConfigurer: None,
             dynamicFingerprint: None,
             dynamicIdentity: IDENTITY.fetch_add(1, Ordering::Relaxed),
         }
@@ -241,6 +368,7 @@ impl ModuleMetadata {
 /// retain the reference-local cache for compatibility with the native API.
 #[derive(Clone)]
 pub struct ForwardReference {
+    pending: Option<Shared<BoxFuture<'static, Result<ModuleDefinition, String>>>>,
     resolver: Arc<dyn Fn() -> Result<Option<ModuleDefinition>, String> + Send + Sync>,
     identity: Arc<()>,
     cache: Arc<ForwardResolution>,
@@ -335,6 +463,23 @@ impl ForwardResolution {
     }
 }
 impl ForwardReference {
+    // Shared keeps a single import identity even when multiple branches
+    // encounter the same module or an awaiting task is cancelled.
+    fn pending(future: BoxFuture<'static, Result<ModuleDefinition, String>>) -> Self {
+        let shared = future.shared();
+        let completed = shared.clone();
+        let mut reference = Self::new(move || {
+            completed.peek().cloned().ok_or_else(|| "async import has not been awaited".to_owned())?
+        });
+        reference.pending = Some(shared);
+        reference
+    }
+    pub(crate) async fn await_import(&self) -> Result<(), String> {
+        if let Some(pending) = &self.pending {
+            pending.clone().await?;
+        }
+        Ok(())
+    }
     pub fn new(f: impl Fn() -> Result<ModuleDefinition, String> + Send + Sync + 'static) -> Self {
         Self::optional(move || f().map(Some))
     }
@@ -344,6 +489,7 @@ impl ForwardReference {
         f: impl Fn() -> Result<Option<ModuleDefinition>, String> + Send + Sync + 'static,
     ) -> Self {
         Self {
+            pending: None,
             resolver: Arc::new(f),
             identity: Arc::new(()),
             cache: Arc::new(ForwardResolution::default()),
@@ -367,11 +513,86 @@ pub enum ModuleDefinition {
     Forward(ForwardReference),
 }
 impl ModuleDefinition {
+    /// Poll sibling async registrations together, as promises created in an
+    /// imports array are already in flight when scanning starts. Shared keeps
+    /// each result (including errors) for compilation in declaration order.
+    pub(crate) async fn settle_imports(imports: &[Self]) {
+        let pending = imports.iter().filter_map(|definition| match definition {
+            Self::Forward(reference) => reference.pending.clone(),
+            _ => None,
+        }).collect::<Vec<_>>();
+        if pending.len() > 1 {
+            drop(futures_util::future::join_all(pending).await);
+        }
+    }
+    /// Keep errors in the module graph so bootstrap reports them through the
+    /// scanner, rather than panicking while a module's metadata is constructed.
+    pub fn from_import<Kind>(value: impl IntoModuleDefinition<Kind>) -> Self {
+        match value.into_module_definition() {
+            Ok(module) => module,
+            Err(error) => Self::Forward(ForwardReference::new(move || Err(error.clone()))),
+        }
+    }
     pub fn static_module(metadata: ModuleMetadata) -> Self {
         Self::Static(Arc::new(metadata))
     }
     pub fn dynamic_module(mut metadata: ModuleMetadata) -> Self {
         metadata.dynamicIdentity = IDENTITY.fetch_add(1, Ordering::Relaxed);
         Self::Dynamic(Arc::new(metadata))
+    }
+}
+
+/// One import list accepts native/Common definitions and fallible configuration.
+/// ConfigModule's compatibility tuple carries a service already owned by its
+/// provider, so retaining only the module does not create a second DI context.
+pub struct AsyncImport;
+/// Unit module structs can be supplied to NestFactory just like static imports.
+pub struct StaticImport;
+impl<M: NativeModule> IntoModuleDefinition<StaticImport> for M {
+    fn into_module_definition(self) -> Result<ModuleDefinition, String> {
+        Ok(M::definition())
+    }
+}
+pub trait IntoModuleDefinition<Kind = ()> {
+    fn into_module_definition(self) -> Result<ModuleDefinition, String>;
+}
+impl<F, M> IntoModuleDefinition<AsyncImport> for F
+where
+    F: Future<Output = M> + Send + 'static,
+    M: IntoModuleDefinition,
+{
+    fn into_module_definition(self) -> Result<ModuleDefinition, String> {
+        let future = async move { self.await.into_module_definition() };
+        Ok(ModuleDefinition::Forward(ForwardReference::pending(future.boxed())))
+    }
+}
+impl IntoModuleDefinition for &ModuleDefinition {
+    fn into_module_definition(self) -> Result<ModuleDefinition, String> {
+        Ok(self.clone())
+    }
+}
+impl IntoModuleDefinition for ModuleMetadata {
+    fn into_module_definition(self) -> Result<ModuleDefinition, String> {
+        Ok(ModuleDefinition::static_module(self))
+    }
+}
+impl IntoModuleDefinition for ModuleDefinition {
+    fn into_module_definition(self) -> Result<ModuleDefinition, String> {
+        Ok(self)
+    }
+}
+impl IntoModuleDefinition for nest_common::DynamicModule {
+    fn into_module_definition(self) -> Result<ModuleDefinition, String> {
+        Ok(self.into())
+    }
+}
+impl<M: IntoModuleDefinition, E: std::fmt::Display> IntoModuleDefinition for Result<M, E> {
+    fn into_module_definition(self) -> Result<ModuleDefinition, String> {
+        self.map_err(|error| error.to_string())?.into_module_definition()
+    }
+}
+impl<M: IntoModuleDefinition, T> IntoModuleDefinition for (M, Arc<T>) {
+    fn into_module_definition(self) -> Result<ModuleDefinition, String> {
+        self.0.into_module_definition()
     }
 }

@@ -31,10 +31,12 @@ pub fn flattenRoutePaths(routes: &[RouteTreeEntry]) -> Vec<(InjectionToken, Stri
 /// Emit the parent, all bare children in their declaration order, then recurse
 /// into explicit child routes in declaration order. Input is never mutated.
 pub fn flattenNestedRoutePaths(routes: &[RouteTreeNode]) -> Vec<(InjectionToken, String)> {
-    fn visit(route: &RouteTreeNode, prefix: &str, out: &mut Vec<(InjectionToken, String)>) {
-        let child = normalize_mount(&route.path);
-        let path = normalize_mount(&format!("{}{child}", prefix.trim_end_matches('/')));
-        if let Some(module) = &route.module {
+    fn visit(route: &RouteTreeNode, prefix: Option<&str>, out: &mut Vec<(InjectionToken, String)>) {
+        let path = match prefix {
+            None => route.path.clone(),
+            Some(parent) => normalize_mount(&format!("{}{}", normalize_mount(parent), normalize_mount(&route.path))),
+        };
+        if let Some(module) = &route.module && !path.is_empty() {
             out.push((module.clone(), path.clone()));
         }
         for child in &route.children {
@@ -44,13 +46,13 @@ pub fn flattenNestedRoutePaths(routes: &[RouteTreeNode]) -> Vec<(InjectionToken,
         }
         for child in &route.children {
             if let RouteTreeChild::Route(route) = child {
-                visit(route, &path, out);
+                visit(route, Some(&path), out);
             }
         }
     }
     let mut result = vec![];
     for route in routes {
-        visit(route, "", &mut result);
+        visit(route, None, &mut result);
     }
     result
 }

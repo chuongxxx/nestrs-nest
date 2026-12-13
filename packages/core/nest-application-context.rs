@@ -9,7 +9,7 @@ use crate::{
         module_ref::{ModuleRef, ModuleRefGetOrResolveOpts},
         settlement_signal::SettlementSignal,
     },
-    interfaces::module_definition_interface::ModuleDefinition,
+    interfaces::module_definition_interface::{IntoModuleDefinition, ModuleDefinition},
 };
 use std::{
     collections::VecDeque,
@@ -17,6 +17,23 @@ use std::{
 };
 
 pub use nest_common::interfaces::nest_application_context_options::LoggerOptions;
+struct SinkLogger(LogSink);
+impl nest_common::LoggerService for SinkLogger {
+    fn write(&self, entry: nest_common::LogEntry) {
+        // A sink may itself forward to a Common Logger.
+        thread_local! { static ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+        if ACTIVE.replace(true) { return; }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) { ACTIVE.set(false); }
+        }
+        let _reset = Reset;
+        match entry.message.as_str() {
+            Some(text) => (self.0)(text),
+            None => (self.0)(&entry.message.to_string()),
+        }
+    }
+}
 struct LoggerState {
     sink: Option<LogSink>,
     buffering: bool,
@@ -72,6 +89,10 @@ impl ApplicationLogger {
             }
         }
     }
+    pub(crate) fn warn(&self, message: impl AsRef<str>) {
+        // Preserve the level through the native string sink and its buffer.
+        self.log(format!("[WARN] {}", message.as_ref()));
+    }
     pub(crate) fn log(&self, message: impl Into<String>) {
         let message = message.into();
         let drain = {
@@ -126,11 +147,53 @@ impl ApplicationLogger {
     pub(crate) fn flushLogsIfAutoFlushEnabled(&self) {
         if self.autoFlush {
             self.flushLogs();
+            nest_common::Logger::flush();
         }
     }
 }
+/// Register before spawning the owner task so concurrent callers join the
+/// same shutdown, including when adapter preparation is still in progress.
+#[derive(Default, Clone)]
+pub(crate) struct ShutdownFlight(
+    Arc<Mutex<Option<tokio::sync::watch::Receiver<Option<Result<(), String>>>>>>,
+);
+impl ShutdownFlight {
+    pub(crate) async fn run<F>(&self, work: F) -> Result<(), String>
+    where
+        F: std::future::Future<Output = Result<(), String>> + Send + 'static,
+    {
+        let (mut result, owner) = {
+            let mut active = self.0.lock().unwrap();
+            if let Some(rx) = active.as_ref().filter(|rx| rx.has_changed().is_ok()) {
+                (rx.clone(), None)
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                *active = Some(rx.clone());
+                (rx, Some(tx))
+            }
+        };
+        if let Some(tx) = owner {
+            let flight = self.clone();
+            let shutdown = async move {
+                let outcome = crate::helpers::rethrow::invoke_callback(|| work).await.and_then(|v| v);
+                flight.0.lock().unwrap().take();
+                tx.send_replace(Some(outcome));
+            };
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(shutdown);
+            } else {
+                shutdown.await;
+            }
+        }
+        result.changed().await.map_err(|_| "shutdown task cancelled".to_owned())?;
+        result.borrow().clone().ok_or("missing shutdown result")?
+    }
+}
+
 #[derive(Default)]
 struct State {
+    flight: ShutdownFlight,
+    nest_shutdown: bool,
     initialized: bool,
     initialization_error: Option<String>,
     closing: bool,
@@ -192,6 +255,7 @@ impl Drop for Operation {
 }
 #[derive(Clone)]
 pub struct NestApplicationContext {
+    pub(crate) abortOnError: bool,
     container: Arc<NestContainer>,
     contextModule: Arc<Module>,
     rootModule: Arc<Module>,
@@ -210,19 +274,57 @@ impl NestApplicationContext {
         contextModule: Arc<Module>,
     ) -> Self {
         Self {
+            abortOnError: false,
             container,
             rootModule: contextModule.clone(),
             contextModule,
-            state: Arc::new(Mutex::new(State::default())),
+            state: Arc::new(Mutex::new(State { nest_shutdown: true, ..Default::default() })),
             shutdownHooks: Arc::new(Default::default()),
             applicationConfigOverride: None,
         }
     }
-    pub fn useLogger(&self, logger: Option<LogSink>) {
+    /// Only change this container's sink when hosting isolated applications.
+    pub fn useLocalLogger(&self, logger: Option<LogSink>) {
         self.container.logger().useLogger(logger);
+    }
+    fn installLogger(&self, sink: Option<LogSink>) {
+        let logger = self.container.logger();
+        logger.useLogger(sink);
+        let flush = logger.state.lock().unwrap().flushOnOverride;
+        if flush { nest_common::Logger::flush(); }
+    }
+    pub fn useLogger(&self, logger: Option<LogSink>) {
+        nest_common::Logger::overrideLogger(logger.clone().map(|sink| {
+            Arc::new(SinkLogger(sink)) as Arc<dyn nest_common::LoggerService>
+        }));
+        self.installLogger(logger);
+    }
+    pub fn useLoggerService(&self, logger: Arc<dyn nest_common::LoggerService>) {
+        nest_common::Logger::overrideLogger(Some(logger));
+        self.routeToCommon();
+    }
+    pub fn useLogLevels(&self, levels: Vec<nest_common::LogLevel>) {
+        nest_common::Logger::setLogLevels(levels);
+        self.routeToCommon();
+    }
+    fn routeToCommon(&self) {
+        self.installLogger(Some(Self::commonSink()));
+    }
+    pub(crate) fn commonSink() -> LogSink {
+        let logger = nest_common::Logger::new("NestApplication");
+        Arc::new(move |message| {
+            if let Some(warning) = message.strip_prefix("[WARN] ") {
+                logger.warn(warning);
+            } else if let Some(error) = message.strip_prefix("[ERROR] ") {
+                logger.error(error);
+            } else {
+                logger.log(message);
+            }
+        })
     }
     pub fn flushLogs(&self) {
         self.container.logger().flushLogs();
+        nest_common::Logger::flush();
     }
     pub fn flushLogsOnOverride(&self) {
         self.container.logger().flushLogsOnOverride();
@@ -232,7 +334,14 @@ impl NestApplicationContext {
     }
     pub(crate) fn printInPreviewModeWarning(&self) {
         if self.container.contextOptions().preview {
-            self.container.logger().log("Application is running in the PREVIEW mode! Providers/controllers will not be instantiated.");
+            for line in [
+                "------------------------------------------------",
+                "Application is running in the PREVIEW mode!",
+                "Providers/controllers will not be instantiated.",
+                "------------------------------------------------",
+            ] {
+                self.container.logger().warn(line);
+            }
         }
     }
     pub(crate) fn assertNotInPreviewMode(&self, methodName: &str) -> Result<(), String> {
@@ -261,20 +370,39 @@ impl NestApplicationContext {
     pub fn selectContextModule(&mut self) {
         self.contextModule = self.rootModule.clone();
     }
-    pub async fn select(&self, definition: &ModuleDefinition) -> Result<Self, String> {
+    pub async fn select<Kind>(&self, definition: impl IntoModuleDefinition<Kind>) -> Result<Self, String> {
+        self.selectWithOptions(definition, nest_common::SelectOptions {
+            abortOnError: self.abortOnError,
+        }).await
+    }
+    pub async fn selectWithOptions<Kind>(
+        &self, definition: impl IntoModuleDefinition<Kind>, options: nest_common::SelectOptions,
+    ) -> Result<Self, String> {
+        let result = crate::helpers::rethrow::invoke_callback(|| async move {
+            let definition = definition.into_module_definition()?;
+            self.select_inner(&definition).await
+        })
+            .await.and_then(|result| result);
+        self.handleCallResult(result, options.abortOnError).map(|mut selected| {
+            selected.abortOnError = options.abortOnError;
+            selected
+        })
+    }
+    async fn select_inner(&self, definition: &ModuleDefinition) -> Result<Self, String> {
         self.assertOpen()?;
-        let token = self
-            .container
-            .getModuleCompiler()
-            .compile(definition)
-            .await?
-            .token;
+        let compiled = self.container.getModuleCompiler().compile(definition).await?;
         let _graph = self.container.tryGraphRead()?;
         let contextModule = self
             .container
-            .getModuleByKey(&token)
-            .ok_or("unknown module")?;
+            .getModuleByKey(&compiled.token)
+            .ok_or_else(|| {
+                crate::errors::exceptions::UnknownModuleException::new(Some(
+                    &compiled.metadata.module.registration.name,
+                ))
+                .to_string()
+            })?;
         Ok(Self {
+            abortOnError: self.abortOnError,
             container: self.container.clone(),
             contextModule,
             rootModule: self.rootModule.clone(),
@@ -289,6 +417,7 @@ impl NestApplicationContext {
         let _graph = self.container.tryGraphRead()?;
         let contextModule = self.container.getModuleByKey(key).ok_or("unknown module")?;
         Ok(Self {
+            abortOnError: self.abortOnError,
             container: self.container.clone(),
             contextModule,
             rootModule: self.rootModule.clone(),
@@ -303,10 +432,27 @@ impl NestApplicationContext {
     fn module_ref(&self) -> ModuleRef {
         ModuleRef::new(&self.container, &self.contextModule)
     }
+    // Called only once the inner operation has released all graph/state locks.
+    fn handleCallResult<T>(&self, result: Result<T, String>, abort: bool) -> Result<T, String> {
+        if let Err(error) = &result {
+            self.container.logger().log(format!("[ExceptionsHandler] {error}"));
+            self.flushLogsIfAutoFlushEnabled();
+            if abort { crate::errors::exceptions_zone::DEFAULT_TEARDOWN(error); }
+        }
+        result
+    }
     pub fn get(
         &self,
         token: &InjectionToken,
         options: Option<ModuleRefGetOrResolveOpts>,
+    ) -> Result<InstanceResult, String> {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.get_inner(token, options)
+        })).unwrap_or_else(|_| Err("provider lookup panicked".into()));
+        self.handleCallResult(result, self.abortOnError)
+    }
+    fn get_inner(
+        &self, token: &InjectionToken, options: Option<ModuleRefGetOrResolveOpts>,
     ) -> Result<InstanceResult, String> {
         if self.state.lock().unwrap().closed {
             return Err("application context is closed".into());
@@ -325,19 +471,16 @@ impl NestApplicationContext {
         context: Option<ContextId>,
         options: Option<ModuleRefGetOrResolveOpts>,
     ) -> Result<InstanceResult, String> {
-        if self.state.lock().unwrap().closed {
-            return Err("application context is closed".into());
-        }
-        self.module_ref()
-            .resolve(
-                token,
-                context,
-                options.unwrap_or(ModuleRefGetOrResolveOpts {
+        let result = crate::helpers::rethrow::invoke_callback(|| async {
+            self.assertOpen()?;
+            self.module_ref().resolve(
+                token, context, options.unwrap_or(ModuleRefGetOrResolveOpts {
                     strict: false,
                     each: false,
                 }),
-            )
-            .await
+            ).await
+        }).await.and_then(|value| value);
+        self.handleCallResult(result, self.abortOnError)
     }
     pub fn registerRequestByContextId(
         &self,
@@ -370,20 +513,26 @@ impl NestApplicationContext {
             // Once entered, initialization belongs to the application, not to
             // a single waiter. Dropping JoinHandle leaves the owner running.
             return runtime
-                .spawn(async move { context.init_inner().await })
+                .spawn(async move { context.initWithRouterHooks(|| Ok(())).await })
                 .await
                 .map_err(|e| format!("application initialization task failed: {e}"))?;
         }
-        self.init_inner().await
+        self.initWithRouterHooks(|| Ok(())).await
     }
-    async fn init_inner(&self) -> Result<(), String> {
+    /// HTTP initialization runs inside the owning application task. A context
+    /// already initialized independently still needs its HTTP hooks installed.
+    pub(crate) async fn initWithRouterHooks(
+        &self,
+        register: impl FnOnce() -> Result<(), String> + Send,
+    ) -> Result<(), String> {
         let (signal, owner) = {
             let mut state = self.state.lock().unwrap();
             if state.closed || state.closing {
                 return Err("application context is closing or closed".into());
             }
             if state.initialized {
-                return Ok(());
+                drop(state);
+                return register();
             }
             if let Some(error) = &state.initialization_error {
                 return Err(error.clone());
@@ -397,7 +546,9 @@ impl NestApplicationContext {
             }
         };
         if !owner {
-            return signal.asPromise().await.map_err(|e| e.to_string());
+            signal.asPromise().await.map_err(|e| e.to_string())?;
+            self.assertOpen()?;
+            return register();
         }
         let guard = Operation {
             state: self.state.clone(),
@@ -407,6 +558,7 @@ impl NestApplicationContext {
         };
         let result = async {
             self.callInitHook().await?;
+            register()?;
             self.callBootstrapHook().await
         }
         .await;
@@ -418,15 +570,22 @@ impl NestApplicationContext {
         }
         guard.finish(result)
     }
-    pub async fn close(&self, signal: Option<String>) -> Result<(), String> {
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let context = self.clone();
-            return runtime
-                .spawn(async move { context.closeWithDisposer(signal, || async { Ok(()) }).await })
-                .await
-                .map_err(|e| format!("application shutdown task failed: {e}"))?;
+    /// Embedded hosts may opt in to a terminal, idempotent close.
+    pub fn useSingleShutdown(&self) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        if state.closing || state.closed {
+            return Err("application shutdown already started".into());
         }
-        self.closeWithDisposer(signal, || async { Ok(()) }).await
+        state.nest_shutdown = false;
+        Ok(())
+    }
+    /// Overlapping calls share a shutdown. A later call starts a fresh cycle.
+    pub async fn close(&self, signal: Option<String>) -> Result<(), String> {
+        let flight = self.state.lock().unwrap().flight.clone();
+        let context = self.clone();
+        flight.run(async move {
+            context.closeWithDisposer(signal, || async { Ok(()) }).await
+        }).await
     }
     pub(crate) async fn closeWithDisposer<F, Fut>(
         &self,
@@ -447,7 +606,7 @@ impl NestApplicationContext {
         self.close(Some(signal)).await
     }
     /// Install automatic shutdown hooks. The returned future is an optional join,
-    /// not a requirement to drive signal handling. Process exit remains caller-owned.
+    /// not a requirement to drive signal handling. Use enableShutdownHooksWithExit for host-managed exit.
     pub fn enableShutdownHooks(
         &self,
         signals: &[crate::hooks::shutdown_signals::ShutdownSignal],
@@ -455,7 +614,22 @@ impl NestApplicationContext {
         self.assertOpen()?;
         let context = self.clone();
         self.registerShutdownHooks(signals, move |signal| async move {
-            context.close(Some(signal)).await
+            let result = context.close(Some(signal.clone())).await;
+            crate::hooks::shutdown_signals::terminate_after_shutdown(&signal, result)
+        })
+    }
+    /// Delegate process termination to the host after signal-driven shutdown.
+    /// On failure the host receives exit code 1. Manual close never calls exit.
+    pub fn enableShutdownHooksWithExit<E: FnOnce(i32) + Send + 'static>(
+        &self,
+        signals: &[crate::hooks::shutdown_signals::ShutdownSignal],
+        exit: E,
+    ) -> Result<impl std::future::Future<Output = Result<(), String>> + Send + use<E>, String> {
+        let context = self.clone();
+        self.registerShutdownHooks(signals, move |signal| async move {
+            let result = context.close(Some(signal)).await;
+            exit(i32::from(result.is_err()));
+            result
         })
     }
     pub(crate) fn registerShutdownHooks<F, Fut>(
@@ -485,7 +659,14 @@ impl NestApplicationContext {
         let (settlement, owner, initialization) = {
             let mut state = self.state.lock().unwrap();
             if state.closed {
-                return state.shutdown_error.clone().map_or(Ok(()), Err);
+                if !state.nest_shutdown {
+                    return state.shutdown_error.clone().map_or(Ok(()), Err);
+                }
+                state.closed = false;
+                state.shutdown_progress = 0;
+                state.shutdown_first_error = None;
+                state.shutdown_signal = signal.clone();
+                state.hook_progress = Arc::new(HookProgress::default());
             }
             let initialization = state.initialization.clone();
             if let Some(s) = state.shutdown.clone() {
@@ -544,10 +725,11 @@ impl NestApplicationContext {
                 }
             };
             let mut state = self.state.lock().unwrap();
-            if let Err(error) = result
-                && state.shutdown_first_error.is_none()
-            {
-                state.shutdown_first_error = Some(error);
+            if let Err(error) = result {
+                if state.nest_shutdown {
+                    return Err(error);
+                }
+                state.shutdown_first_error.get_or_insert(error);
             }
             state.shutdown_progress = phase + 1;
             match phase {
@@ -592,6 +774,11 @@ impl NestApplicationContext {
             {
                 if !phase.teardown() {
                     return Err(error);
+                }
+                // Nest's teardown hooks log rejected callbacks via allSettled.
+                // A failing disposer still rejects the shutdown sequence.
+                if self.state.lock().unwrap().nest_shutdown {
+                    continue;
                 }
                 if first_error.is_none() {
                     first_error = Some(error);

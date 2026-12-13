@@ -5,7 +5,7 @@ use super::{
     module::{HostCollection, Module},
     settlement_signal::{SettlementSignal, SettlementSignalRef},
 };
-use futures_util::future::join_all;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     future::Future,
@@ -83,6 +83,7 @@ pub struct Injector {
     instanceDecorator: Option<SafeInstanceDecorator>,
     contextDeferred: Arc<ContextDeferredRegistry>,
     imported_cache: Arc<Mutex<ImportedLookupCache>>,
+    warned_classes: Arc<Mutex<std::collections::HashSet<std::any::TypeId>>>,
 }
 type Link = (Arc<Module>, Arc<InstanceWrapper>);
 #[derive(Default)]
@@ -505,6 +506,7 @@ impl Injector {
             instanceDecorator,
             contextDeferred: Arc::new(ContextDeferredRegistry::default()),
             imported_cache: Arc::new(Mutex::new(ImportedLookupCache::default())),
+            warned_classes: Default::default(),
         }
     }
     fn getNowTimestamp() -> std::time::Instant {
@@ -513,17 +515,31 @@ impl Injector {
     pub fn container(&self) -> &Arc<NestContainer> {
         &self.container
     }
+    fn propertyPrototype(wrapper: &InstanceWrapper) -> Option<PrototypeFactory> {
+        let Some(Metatype::Class { prototype: Some(factory), .. }) = wrapper.metatype() else {
+            return None;
+        };
+        matches!(wrapper.native_metadata_value("nest:property_prototype", None),
+            Some(nest_common::MetadataValue::Bool(true))).then_some(factory)
+    }
+    fn prototypePlan(&self, wrapper: &InstanceWrapper) -> Option<&super::container::PrototypePlan> {
+        let plans = &self.container.contextOptions().prototypes;
+        if plans.is_empty() || wrapper.isNotMetatype() { return None; }
+        plans.get(&wrapper.class_ref()?)
+    }
     pub fn loadPrototype(&self, wrapper: &Arc<InstanceWrapper>) {
         // A second bootstrap/prototype pass must not replace a pending host
         // (its owner and waiters still hold that host) or a resolved value.
-        let host = wrapper.getInstanceByContextId(&STATIC_CONTEXT, None);
+        let host = wrapper.host_for_load(&STATIC_CONTEXT, None);
         {
             let slot = host.lock().unwrap();
             if slot.isResolved || slot.isPending || slot.instance.is_some() {
                 return;
             }
         }
-        if let Some(instance) = wrapper.createPrototype(&STATIC_CONTEXT) {
+        let prototype = self.prototypePlan(wrapper).map(|plan| (plan.allocate)())
+            .or_else(|| wrapper.createPrototype(&STATIC_CONTEXT));
+        if let Some(instance) = prototype {
             let mut slot = host.lock().unwrap();
             if !slot.isResolved && !slot.isPending && slot.instance.is_none() {
                 slot.instance = Some(instance);
@@ -531,11 +547,46 @@ impl Injector {
             // Losing candidate drops after the lock is released.
         }
     }
+    /// Resolve the constructor selected by constructor_from during provider
+    /// registration. Nested providers release the stack even on unwind.
+    pub fn getConstructorOwner<P: crate::interfaces::module_definition_interface::NativeInjectable>()
+        -> NativeConstructor
+    {
+        use std::{any::TypeId, cell::RefCell};
+        thread_local! {
+            static OWNERS: RefCell<Vec<TypeId>> = const { RefCell::new(Vec::new()) };
+        }
+        struct Pop;
+        impl Drop for Pop {
+            fn drop(&mut self) { OWNERS.with(|stack| { stack.borrow_mut().pop(); }); }
+        }
+        let fail = |reason: &'static str| NativeConstructor::sync(Vec::new(), move |_| {
+            Err(format!("{reason}: {}", std::any::type_name::<P>()))
+        });
+        if OWNERS.with(|stack| stack.borrow().contains(&TypeId::of::<P>())) {
+            return fail("circular constructor_from");
+        }
+        OWNERS.with(|stack| stack.borrow_mut().push(TypeId::of::<P>()));
+        let _pop = Pop;
+        P::provider().constructor.unwrap_or_else(|| fail("missing inherited constructor"))
+    }
     pub fn getClassDependencies(&self, wrapper: &InstanceWrapper) -> Vec<DependencySpec> {
-        wrapper
-            .native_constructor()
-            .map(|c| c.dependencies)
-            .unwrap_or_default()
+        let dependencies = wrapper.native_constructor().map(|c| c.dependencies).unwrap_or_default();
+        if dependencies.is_empty() {
+            self.warnOnMissingDecoratorMetadata(wrapper);
+        }
+        dependencies
+    }
+    fn warnOnMissingDecoratorMetadata(&self, wrapper: &InstanceWrapper) {
+        let Some(nest_common::MetadataValue::Number(index)) =
+            wrapper.native_metadata_value("nest:missing_constructor_param", None)
+        else { return };
+        let Some(class) = wrapper.class_ref() else { return };
+        if !self.warned_classes.lock().unwrap().insert(class) { return; }
+        nest_common::Logger::new("Injector").warn(format!(
+            "Missing injection metadata for {}::new parameter {index}. Add #[Inject] to the constructor. DI is using Default.",
+            wrapper.name
+        ));
     }
     pub fn getFactoryProviderDependencies(&self, wrapper: &InstanceWrapper) -> Vec<DependencySpec> {
         wrapper
@@ -551,9 +602,11 @@ impl Injector {
             })
     }
     pub fn reflectConstructorParams(&self, wrapper: &InstanceWrapper) -> Vec<InjectionToken> {
-        self.getClassDependencies(wrapper)
-            .into_iter()
-            .map(|d| d.token)
+        self.getClassDependencies(wrapper).into_iter().map(|d| d.token).collect()
+    }
+    pub fn reflectSelfParams(&self, wrapper: &InstanceWrapper) -> Vec<(usize, InjectionToken)> {
+        self.getClassDependencies(wrapper).into_iter().enumerate()
+            .filter_map(|(index, dependency)| dependency.self_declared.then_some((index, dependency.token)))
             .collect()
     }
     pub fn reflectOptionalParams(&self, wrapper: &InstanceWrapper) -> Vec<usize> {
@@ -599,7 +652,7 @@ impl Injector {
                 );
                 for dependency in dependencies {
                     let token = dependency.token;
-                    if Self::isInquirer(&token)
+                    if Self::isInquirerToken(&token)
                         || self.tryLookupComponent(&module, &token)?.is_some()
                         || !attempted.insert(token.clone())
                     {
@@ -755,6 +808,7 @@ impl Injector {
             Self::printLookingForProviderLog(token, &imported);
             if imported.exports().contains(token)
                 && let Some(w) = imported.getProviderByKey(token)
+                && !w.isDetached()
             {
                 Self::printFoundInModuleLog(token, &imported);
                 return Some((imported, w));
@@ -763,25 +817,51 @@ impl Injector {
         }
         None
     }
+    /// Metadata lookup preserves the original alias if its chain is incomplete
+    /// or cyclic. Instance loading must instead report the invalid chain.
     pub fn getAliasedWrapper(
         &self,
         module: &Arc<Module>,
         wrapper: &Arc<InstanceWrapper>,
     ) -> Result<Link, String> {
+        self.follow_alias(module, wrapper, false)
+    }
+    pub(crate) fn require_alias_target(
+        &self,
+        module: &Arc<Module>,
+        wrapper: &Arc<InstanceWrapper>,
+    ) -> Result<Link, String> {
+        self.follow_alias(module, wrapper, true)
+    }
+    fn follow_alias(
+        &self,
+        module: &Arc<Module>,
+        wrapper: &Arc<InstanceWrapper>,
+        strict: bool,
+    ) -> Result<Link, String> {
+        let unresolved = |reason: String| {
+            if strict {
+                Err(reason)
+            } else {
+                Ok((module.clone(), wrapper.clone()))
+            }
+        };
         let mut current = (module.clone(), wrapper.clone());
         let mut visited = HashSet::new();
         while current.1.isAlias() {
             if !visited.insert(Arc::as_ptr(&current.1) as usize) {
-                return Err("cyclic useExisting alias".into());
+                return unresolved("cyclic useExisting alias".into());
             }
-            let token = current
-                .1
-                .inject()
-                .and_then(|v| v.into_iter().next())
-                .ok_or("alias has no target")?;
-            current = self
-                .lookupComponent(&current.0, &token)
-                .ok_or_else(|| format!("unknown alias target {token:?}"))?;
+            let Some(token) = current.1.inject().and_then(|v| v.into_iter().next()) else {
+                return unresolved("alias has no target".into());
+            };
+            let Some(next) = self.tryLookupComponent(&current.0, &token)? else {
+                return unresolved(format!("unknown alias target {token:?}"));
+            };
+            if !Arc::ptr_eq(&current.0, &next.0) {
+                current.1.recordCtorMetadata(0, next.1.clone());
+            }
+            current = next;
         }
         Ok(current)
     }
@@ -793,11 +873,14 @@ impl Injector {
         index: Option<usize>,
         property: Option<&str>,
     ) -> Result<Option<Link>, DependencyPreparationError> {
-        if spec.token == InjectionToken::named(crate::injector::INQUIRER) {
+        if Self::isInquirerToken(&spec.token) {
             return Ok(None);
         }
-        match self.lookupComponent(module, &spec.token) {
-            Some(link) if !std::ptr::eq(link.1.as_ref(), wrapper) || spec.isForwardRef() => {
+        match self.tryLookupComponent(module, &spec.token)? {
+            Some(link)
+                if spec.isForwardRef()
+                    || (spec.token != wrapper.token && !std::ptr::eq(link.1.as_ref(), wrapper)) =>
+            {
                 Ok(Some(link))
             }
             _ if spec.optional => Ok(None),
@@ -824,6 +907,14 @@ impl Injector {
     /// records the concrete provider behind an alias; an alias itself records
     /// its immediate dependency. Cyclic/missing alias targets remain visible
     /// during metadata lookup and fail during graph validation or loading.
+    pub fn resolveSingleParamWrapper(
+        &self, wrapper: &Arc<InstanceWrapper>, module: &Arc<Module>,
+        spec: Option<&DependencySpec>, context: &InjectorDependencyContext,
+    ) -> Result<Option<Link>, String> {
+        let spec = spec.ok_or_else(|| crate::errors::exceptions::UndefinedDependencyException::new(
+            &wrapper.name, context, Some(module)).to_string())?;
+        self.resolveComponentWrapper(module, wrapper, spec, context)
+    }
     pub fn resolveComponentWrapper(
         &self,
         module: &Arc<Module>,
@@ -841,7 +932,7 @@ impl Injector {
         spec: &DependencySpec,
         dependency_context: &InjectorDependencyContext,
     ) -> Result<Option<Link>, DependencyPreparationError> {
-        Self::printResolvingDependenciesLog(&spec.token, wrapper);
+        Self::printResolvingDependenciesLog(&spec.token, wrapper, module);
         // A metadata hit is only reusable while the live registration still
         // points to the same non-alias wrapper. Do not trust a sparse metadata
         // snapshot or an alias whose target may have changed. Imported
@@ -858,8 +949,11 @@ impl Injector {
             dependency_context.index,
             dependency_context.key.as_deref(),
         )?;
-        let link = link.map(|link| self.getDependencyWrapper(link, wrapper));
-        self.addDependencyMetadata(wrapper, link.as_ref(), dependency_context);
+        let link = link
+            .map(|link| self.getDependencyWrapper(link, wrapper))
+            .transpose()
+            .map_err(DependencyPreparationError::Other)?;
+        self.addDependencyMetadata(wrapper, link.as_ref(), dependency_context, spec.property_symbol);
         Ok(link)
     }
     fn lookupPreparedLocalDependency(
@@ -869,17 +963,23 @@ impl Injector {
         spec: &DependencySpec,
         context: &InjectorDependencyContext,
     ) -> Option<Link> {
-        if Self::isInquirer(&spec.token) || wrapper.isDetached() {
-            return None;
-        }
         let cached = match (context.index, context.key.as_deref()) {
             (Some(index), _) => wrapper.ctor_metadata_at(index),
-            (None, Some(key)) => wrapper.property_metadata_at(key),
+            (None, Some(key)) => wrapper.property_metadata_at(key, spec.property_symbol),
             _ => None,
         }?;
-        if cached.isAlias()
+        Self::validatePreparedDependency(module, wrapper, spec, cached)
+    }
+    fn validatePreparedDependency(
+        module: &Arc<Module>,
+        wrapper: &InstanceWrapper,
+        spec: &DependencySpec,
+        cached: Arc<InstanceWrapper>,
+    ) -> Option<Link> {
+        if wrapper.isDetached() || Self::isInquirerToken(&spec.token) || cached.isAlias()
             || cached.isDetached()
-            || (std::ptr::eq(wrapper, cached.as_ref()) && !spec.isForwardRef())
+            || (!spec.isForwardRef()
+                && (spec.token == wrapper.token || std::ptr::eq(wrapper, cached.as_ref())))
         {
             return None;
         }
@@ -891,11 +991,11 @@ impl Injector {
         Self::printFoundInModuleLog(&spec.token, module);
         Some((module.clone(), current))
     }
-    fn getDependencyWrapper(&self, link: Link, wrapper: &InstanceWrapper) -> Link {
+    fn getDependencyWrapper(&self, link: Link, wrapper: &InstanceWrapper) -> Result<Link, String> {
         if link.1.isAlias() && !wrapper.isAlias() {
-            self.getAliasedWrapper(&link.0, &link.1).unwrap_or(link)
+            self.getAliasedWrapper(&link.0, &link.1)
         } else {
-            link
+            Ok(link)
         }
     }
     fn addDependencyMetadata(
@@ -903,6 +1003,7 @@ impl Injector {
         wrapper: &Arc<InstanceWrapper>,
         dependency: Option<&Link>,
         context: &InjectorDependencyContext,
+        symbol: Option<u64>,
     ) {
         if let Some(index) = context.index {
             if let Some((_, target)) = dependency {
@@ -912,9 +1013,9 @@ impl Injector {
             }
         } else if let Some(key) = &context.key {
             if let Some((_, target)) = dependency {
-                wrapper.recordPropertiesMetadata(key.clone(), target.clone());
+                wrapper.recordPropertiesMetadata(key.clone(), symbol, target.clone());
             } else {
-                wrapper.removePropertiesMetadata(key);
+                wrapper.removePropertiesMetadata(key, symbol);
             }
         }
     }
@@ -995,39 +1096,12 @@ impl Injector {
                 let transient = wrapper.isTransient();
                 active_transients += usize::from(transient);
                 let mut dependencies = Vec::new();
-                for (index, spec) in self.dependencies(&wrapper).iter().enumerate() {
-                    let context = InjectorDependencyContext {
-                        index: Some(index),
-                        ..Default::default()
-                    };
-                    if let Some(link) =
-                        self.resolve_component_detailed(&module, &wrapper, spec, &context)?
-                    {
-                        if spec.isForwardRef() {
-                            deferred.push((wrapper.clone(), link.1.clone()));
-                            roots.push(link);
-                        } else {
-                            dependencies.push(link);
-                        }
-                    }
-                }
-                for property in self.reflectProperties(&wrapper) {
-                    let context = InjectorDependencyContext {
-                        key: Some(property.key.clone()),
-                        ..Default::default()
-                    };
-                    if let Some(link) = self.resolve_component_detailed(
-                        &module,
-                        &wrapper,
-                        &property.dependency,
-                        &context,
-                    )? {
-                        if property.dependency.isForwardRef() {
-                            deferred.push((wrapper.clone(), link.1.clone()));
-                            roots.push(link);
-                        } else {
-                            dependencies.push(link);
-                        }
+                for (link, forward) in self.lookupSkippedProviderDependencies(&module, &wrapper)? {
+                    if forward {
+                        deferred.push((wrapper.clone(), link.1.clone()));
+                        roots.push(link);
+                    } else {
+                        dependencies.push(link);
                     }
                 }
                 for enhancer in wrapper.getEnhancersMetadata() {
@@ -1081,91 +1155,127 @@ impl Injector {
         }
         Ok(())
     }
-    fn shouldSkipProviderLoading(&self, wrapper: &InstanceWrapper, module: &Module) -> bool {
-        wrapper.isDetached()
-            || !wrapper.isDependencyTreeStatic()
-            || wrapper.isTransient()
-            || (self.container.contextOptions().preview && !module.initOnPreview())
+    /// Link every direct edge even when a previous lookup failed. Like
+    /// allSettled, preserve declaration order for the reported error.
+    fn lookupSkippedProviderDependencies(
+        &self, module: &Arc<Module>, wrapper: &Arc<InstanceWrapper>,
+    ) -> Result<Vec<(Link, bool)>, DependencyPreparationError> {
+        let mut links = Vec::new();
+        let mut first_error = None;
+        let mut lookup = |spec: &DependencySpec, context: InjectorDependencyContext| {
+            match self.resolve_component_detailed(module, wrapper, spec, &context) {
+                Ok(Some(link)) => links.push((link, spec.isForwardRef())),
+                Ok(None) => {}
+                Err(error) => {
+                    self.addDependencyMetadata(wrapper, None, &context, spec.property_symbol);
+                    first_error.get_or_insert(error);
+                }
+            }
+        };
+        for (index, spec) in self.dependencies(wrapper).iter().enumerate() {
+            lookup(spec, InjectorDependencyContext { index: Some(index), ..Default::default() });
+        }
+        for property in self.reflectProperties(wrapper) {
+            lookup(&property.dependency, InjectorDependencyContext {
+                key: Some(property.key), ..Default::default()
+            });
+        }
+        first_error.map_or(Ok(links), Err)
     }
-    /// Top-level bootstrap only: dependencies themselves use the inner instance
-    /// load path, never await enhancers while the host constructor is pending.
+    pub fn isInContext(wrapper: &InstanceWrapper, resolution: &ResolutionContext,
+        root: Option<&InstanceWrapper>) -> bool {
+        let context = &resolution.contextId;
+        let caller = resolution.inquirer.as_deref();
+        wrapper.isStatic(context, caller, root)
+            || wrapper.isInRequestScope(context, caller)
+            || wrapper.isLazyTransient(context, caller)
+            || wrapper.isExplicitlyRequested(context, caller)
+    }
+    fn shouldSkipProviderLoading(wrapper: &InstanceWrapper, resolution: &ResolutionContext) -> bool {
+        resolution.contextId == *STATIC_CONTEXT && match resolution.inquirer.as_deref() {
+            None => wrapper.isTransient() || wrapper.scope() == Scope::REQUEST,
+            Some(caller) => !Self::isInContext(caller, resolution, None),
+        }
+    }
     pub async fn loadProvider(
-        &self,
-        wrapper: &Arc<InstanceWrapper>,
-        module: &Arc<Module>,
+        &self, wrapper: &Arc<InstanceWrapper>, module: &Arc<Module>,
+    ) -> Result<(), String> {
+        self.loadProviderWithContext(wrapper, module,
+            &Self::createResolutionContext(&STATIC_CONTEXT, None, None)).await
+    }
+    pub async fn loadProviderWithContext(
+        &self, wrapper: &Arc<InstanceWrapper>, module: &Arc<Module>, resolution: &ResolutionContext,
     ) -> Result<(), String> {
         let _graph = self.container.tryGraphReadForModule(module)?;
-        self.prepare(module, wrapper)?;
-        if self.shouldSkipProviderLoading(wrapper, module) {
+        if resolution.inquirer.is_some() && Self::shouldSkipProviderLoading(wrapper, resolution) {
             return Ok(());
         }
-        self.load_prepared(wrapper, module, &STATIC_CONTEXT, None)
-            .await?;
-        self.loadEnhancers(
-            module,
-            &STATIC_CONTEXT,
-            Some(wrapper.clone()),
-            wrapper
-                .getEnhancersMetadata()
-                .into_iter()
-                .filter(|w| w.isTransient())
-                .collect(),
-        )
-        .await
+        self.prepare(module, wrapper)?;
+        if Self::shouldSkipProviderLoading(wrapper, resolution)
+            || !self.canLoad(wrapper, module, resolution) {
+            return Ok(());
+        }
+        self.resolveRoot(wrapper, module, resolution).await?;
+        if resolution.contextId == *STATIC_CONTEXT && resolution.inquirer.is_none() {
+            self.loadEnhancers(module, &STATIC_CONTEXT, Some(wrapper.clone()),
+                wrapper.getEnhancersMetadata().into_iter().filter(|w| w.isTransient()).collect()).await
+        } else {
+            self.loadEnhancersPerContext(wrapper, module, &resolution.contextId).await
+        }
+    }
+    fn canLoad(&self, wrapper: &InstanceWrapper, module: &Module, resolution: &ResolutionContext) -> bool {
+        !wrapper.isDetached() && !(self.container.contextOptions().preview && !module.initOnPreview())
+            && (Self::isInContext(wrapper, resolution, None)
+                || (resolution.contextId != *STATIC_CONTEXT && wrapper.isDependencyTreeStatic()
+                    && !wrapper.isTransient()))
     }
     pub async fn loadController(
-        &self,
-        wrapper: &Arc<InstanceWrapper>,
-        module: &Arc<Module>,
+        &self, wrapper: &Arc<InstanceWrapper>, module: &Arc<Module>,
+    ) -> Result<(), String> {
+        self.loadControllerWithContext(wrapper, module, &STATIC_CONTEXT).await
+    }
+    pub async fn loadControllerWithContext(
+        &self, wrapper: &Arc<InstanceWrapper>, module: &Arc<Module>, context: &ContextId,
     ) -> Result<(), String> {
         let _graph = self.container.tryGraphReadForModule(module)?;
         self.prepare(module, wrapper)?;
-        if wrapper.isDetached()
-            || !wrapper.isDependencyTreeStatic()
-            || (self.container.contextOptions().preview && !module.initOnPreview())
-        {
-            return Ok(());
+        let resolution = Self::createResolutionContext(context, Some(wrapper.clone()), None);
+        if !self.canLoad(wrapper, module, &resolution) { return Ok(()); }
+        self.resolveRoot(wrapper, module, &resolution).await?;
+        if wrapper.isDependencyTreeStatic() {
+            self.loadEnhancers(module, context, Some(wrapper.clone()), wrapper.getEnhancersMetadata()).await
+        } else {
+            self.loadEnhancersPerContext(wrapper, module, context).await
         }
-        self.load_prepared(wrapper, module, &STATIC_CONTEXT, Some(wrapper.clone()))
-            .await?;
-        self.loadEnhancers(
-            module,
-            &STATIC_CONTEXT,
-            Some(wrapper.clone()),
-            wrapper.getEnhancersMetadata(),
-        )
-        .await
     }
     pub async fn loadInjectable(
-        &self,
-        wrapper: &Arc<InstanceWrapper>,
-        module: &Arc<Module>,
+        &self, wrapper: &Arc<InstanceWrapper>, module: &Arc<Module>,
+    ) -> Result<(), String> {
+        self.loadInjectableWithContext(wrapper, module, &STATIC_CONTEXT, None).await
+    }
+    pub async fn loadInjectableWithContext(
+        &self, wrapper: &Arc<InstanceWrapper>, module: &Arc<Module>, context: &ContextId,
+        inquirer: Option<Arc<InstanceWrapper>>,
     ) -> Result<(), String> {
         let _graph = self.container.tryGraphReadForModule(module)?;
         self.prepare(module, wrapper)?;
-        if self.shouldSkipProviderLoading(wrapper, module) {
-            return Ok(());
-        }
-        self.load_prepared(wrapper, module, &STATIC_CONTEXT, None)
-            .await
-            .map(|_| ())
+        let resolution = Self::createResolutionContext(context, inquirer, None);
+        if !self.canLoad(wrapper, module, &resolution) { return Ok(()); }
+        self.resolveRoot(wrapper, module, &resolution).await.map(|_| ())
     }
     pub async fn loadMiddleware(
-        &self,
-        wrapper: &Arc<InstanceWrapper>,
-        module: &Arc<Module>,
+        &self, wrapper: &Arc<InstanceWrapper>, module: &Arc<Module>,
+    ) -> Result<(), String> {
+        self.loadMiddlewareWithContext(wrapper, module, &STATIC_CONTEXT, None).await
+    }
+    pub async fn loadMiddlewareWithContext(
+        &self, wrapper: &Arc<InstanceWrapper>, module: &Arc<Module>, context: &ContextId,
+        inquirer: Option<Arc<InstanceWrapper>>,
     ) -> Result<(), String> {
         let _graph = self.container.tryGraphReadForModule(module)?;
-        self.prepare(module, wrapper)?;
-        if wrapper.isDetached()
-            || !wrapper.isDependencyTreeStatic()
-            || (self.container.contextOptions().preview && !module.initOnPreview())
-        {
-            return Ok(());
-        }
-        self.load_prepared(wrapper, module, &STATIC_CONTEXT, Some(wrapper.clone()))
-            .await
-            .map(|_| ())
+        self.loadPrototype(wrapper);
+        self.loadInjectableWithContext(wrapper, module, context,
+            inquirer.or_else(|| Some(wrapper.clone()))).await
     }
     /// Native entry point. Scope metadata must be linked even when called
     /// directly, without the application's bootstrap/InstanceLoader pass.
@@ -1224,14 +1334,14 @@ impl Injector {
         inquirer: Option<&Arc<InstanceWrapper>>,
         effective_inquirer_id: Option<String>,
     ) -> Option<String> {
-        if wrapper.isTransient() {
-            Some(
-                effective_inquirer_id
-                    .unwrap_or_else(|| inquirer.unwrap_or(wrapper).runtime_inquirer_id()),
-            )
-        } else {
-            None
-        }
+        // Only transient slots are indexed by consumer. An explicit resolve
+        // without a caller uses the requested wrapper as its own consumer.
+        wrapper.isTransient().then(|| {
+            effective_inquirer_id.unwrap_or_else(|| Self::getInquirerId(inquirer.unwrap_or(wrapper)))
+        })
+    }
+    fn getInquirerId(inquirer: &InstanceWrapper) -> String {
+        inquirer.runtime_inquirer_id()
     }
     fn getInstanceHost(
         &self,
@@ -1239,11 +1349,11 @@ impl Injector {
         effective_context: &ContextId,
         inquirer_id: Option<&str>,
     ) -> InstanceHost {
-        wrapper.getInstanceByContextId(effective_context, inquirer_id)
+        wrapper.host_for_load(effective_context, inquirer_id)
     }
     /// Top-level entry points which already prepared the entire graph must
     /// not traverse it again before starting the first constructor.
-    fn load_prepared<'a>(
+    pub(crate) fn load_prepared<'a>(
         &'a self,
         wrapper: &'a Arc<InstanceWrapper>,
         module: &'a Arc<Module>,
@@ -1261,7 +1371,7 @@ impl Injector {
         module: &Arc<Module>,
         resolution: &ResolutionContext,
     ) -> Result<Instance, String> {
-        let (_, canonical) = self.getAliasedWrapper(module, wrapper)?;
+        let (_, canonical) = self.require_alias_target(module, wrapper)?;
         let storage = self.getContextId(&canonical, &resolution.contextId);
         self.resolveRootAt(wrapper, module, resolution, &storage)
             .await
@@ -1273,7 +1383,7 @@ impl Injector {
         resolution: &ResolutionContext,
         storage: &ContextId,
     ) -> Result<Instance, String> {
-        let (_, canonical) = self.getAliasedWrapper(module, wrapper)?;
+        let (_, canonical) = self.require_alias_target(module, wrapper)?;
         if canonical.isDetached() {
             return Err("provider was detached".into());
         }
@@ -1319,7 +1429,7 @@ impl Injector {
         inquirer: Option<&Arc<InstanceWrapper>>,
     ) -> Result<Option<Instance>, String> {
         let _graph = self.container.tryGraphReadForModule(module)?;
-        let (owner, canonical) = self.getAliasedWrapper(module, wrapper)?;
+        let (owner, canonical) = self.require_alias_target(module, wrapper)?;
         let _owner_graph = self.container.tryGraphReadForModule(&owner)?;
         if canonical.isDetached() || inquirer.is_some_and(|w| w.isDetached()) {
             return Ok(None);
@@ -1354,10 +1464,15 @@ impl Injector {
             .lookup(&STATIC_CONTEXT, None)
             .ok_or_else(|| format!("{} has not been initialized", wrapper.name))?;
         let binding = ForwardHost::new(&STATIC_CONTEXT, None, &root);
+        let preview_shell = self.container.contextOptions().preview
+            && (Self::propertyPrototype(wrapper).is_some() || self.prototypePlan(wrapper).is_some());
         let (value, mut queue) = {
             let slot = root.lock().unwrap();
             if let Some(error) = slot.deferredState.failure() {
                 return Err(error);
+            }
+            if preview_shell && !slot.isResolved && !slot.isPending {
+                return slot.instance.clone().ok_or("preview provider has no prototype".into());
             }
             if !slot.isResolved || slot.isPending {
                 return Err(format!("{} has not been initialized", wrapper.name));
@@ -1417,7 +1532,7 @@ impl Injector {
         resolution: &ResolutionContext,
     ) -> Result<(), String> {
         let _graph = self.container.tryGraphReadForModule(module)?;
-        let (_, wrapper) = self.getAliasedWrapper(module, wrapper)?;
+        let (_, wrapper) = self.require_alias_target(module, wrapper)?;
         let inquirer_id = Self::getContextInquirerId(
             &wrapper,
             resolution.inquirer.as_ref(),
@@ -1611,7 +1726,7 @@ impl Injector {
             resolution.inquirer.as_ref(),
             resolution.effectiveInquirerId.clone(),
         );
-        let host = wrapper.getInstanceByContextId(effective, inquirer_id.as_deref());
+        let host = wrapper.host_for_load(effective, inquirer_id.as_deref());
         let state = host.lock().unwrap().deferredState.clone();
         (
             DeferredLoad {
@@ -1643,18 +1758,10 @@ impl Injector {
                 return Err("provider was detached".into());
             }
             if self.container.contextOptions().preview && !module.initOnPreview() {
-                // Native classes have no safe JS-style uninitialised prototype.
-                // Already-registered values remain readable; constructors do not run.
-                let host = wrapper.getInstanceByContextId(&STATIC_CONTEXT, None);
-                let slot = host.lock().unwrap();
                 if wrapper.scope() == Scope::DEFAULT
                     && wrapper.isDependencyTreeStatic()
-                    && slot.isResolved
                 {
-                    return slot
-                        .instance
-                        .clone()
-                        .ok_or("preview provider has no instance".into());
+                    return self.read_static_instance(wrapper);
                 }
                 return Err(format!(
                     "{} cannot be constructed in preview mode",
@@ -1662,7 +1769,7 @@ impl Injector {
                 ));
             }
             if wrapper.isAlias() {
-                let (host, alias) = self.getAliasedWrapper(module, wrapper)?;
+                let (host, alias) = self.require_alias_target(module, wrapper)?;
                 let result = self
                     .loadInstanceWithResolution(&alias, &host, resolution, effective, parent_signal)
                     .await?;
@@ -1778,11 +1885,23 @@ impl Injector {
             let started = Self::getNowTimestamp();
             let result = async {
                 if wrapper.token == InjectionToken::named(crate::router::REQUEST) {
-                    if let Some(payload) = contextId.payload() {
-                        return Ok(payload);
-                    }
-                    return Err("REQUEST was not registered for this context".into());
+                    return contextId.payload()
+                        .or_else(crate::router::request::request_providers::noop)
+                        .ok_or_else(|| "REQUEST was not registered for this context".to_string());
                 }
+                // Only the owner of this generation allocates a scoped shell.
+                // Run user factories outside the slot lock, including retries.
+                let plan = self.prototypePlan(wrapper);
+                let automatic = Self::propertyPrototype(wrapper);
+                let prototype = plan.map(|plan| &plan.allocate).or(automatic.as_ref());
+                let shell = prototype.map(|allocate| {
+                    let existing = guard.host.lock().unwrap().instance.clone();
+                    existing.unwrap_or_else(|| {
+                        let value = allocate();
+                        guard.host.lock().unwrap().instance = Some(value.clone());
+                        value
+                    })
+                });
                 let args = self
                     .resolveConstructorParamsWithInquirer(
                         wrapper,
@@ -1807,7 +1926,13 @@ impl Injector {
                         Some(&edges),
                     )
                     .await?;
-                let instance = self.instantiateClass(wrapper, args).await?;
+                let instance = match (plan, shell) {
+                    (None, Some(existing)) => match &self.instanceDecorator {
+                        Some(decorate) => decorate(existing),
+                        None => existing,
+                    },
+                    (plan, shell) => self.instantiateWithPrototype(wrapper, args, plan.zip(shell)).await?,
+                };
                 self.applyProperties(&instance, props)?;
                 let depth = wrapper
                     .getCtorMetadata()
@@ -1900,26 +2025,92 @@ impl Injector {
     ) -> Result<Vec<Option<Instance>>, String> {
         // prepare() has already linked the whole graph. Poll independent loads
         // concurrently and preserve argument order, even if factories finish out of order.
-        // Unlike try_join_all, join_all waits for every started load to settle.
         let dependencies = self.dependencies(wrapper);
-        join_all(dependencies.iter().enumerate().map(|(i, spec)| {
-            self.resolveParam(
-                wrapper,
-                module,
-                spec,
-                context,
-                owner_storage,
-                inquirer,
-                inquirerId,
-                Some(i),
-                None,
-                parent_signal,
-                edges,
-            )
-        }))
-        .await
-        .into_iter()
-        .collect()
+        let snapshot = (*context != *STATIC_CONTEXT && !dependencies.is_empty())
+            .then(|| wrapper.getCtorMetadata())
+            .filter(|items| Self::hasDenseCtorMetadata(items, dependencies.len()));
+        let inputs = dependencies.into_iter().enumerate().map(|(i, spec)| {
+            let cached = snapshot.as_ref().and_then(|items| items[i].clone());
+            (spec, cached, Some(i), None)
+        }).collect();
+        self.resolveBatch(wrapper, module, context, owner_storage, inquirer, inquirerId,
+            parent_signal, edges, inputs).await
+    }
+
+    // Resolve siblings in completion order but construct arguments in declaration
+    // order. On error only the remaining work moves to a runtime task. Cancellation
+    // before any error still drops the owned futures and their pending guards.
+    #[allow(clippy::too_many_arguments)]
+    async fn resolveBatch(
+        &self,
+        wrapper: &Arc<InstanceWrapper>,
+        module: &Arc<Module>,
+        context: &ContextId,
+        storage: &ContextId,
+        inquirer: Option<&Arc<InstanceWrapper>>,
+        id: Option<&str>,
+        signal: Option<&Arc<SettlementSignal>>,
+        edges: Option<&DeferredEdges>,
+        inputs: Vec<(DependencySpec, Option<Arc<InstanceWrapper>>, Option<usize>, Option<String>)>,
+    ) -> Result<Vec<Option<Instance>>, String> {
+        if inputs.len() <= 1 {
+            let Some((spec, cached, index, key)) = inputs.into_iter().next() else {
+                return Ok(Vec::new());
+            };
+            return self.resolveParam(wrapper, module, &spec, cached, context, storage, inquirer,
+                id, index, key.as_deref(), signal, edges).await.map(|item| vec![item]);
+        }
+        let mut output = vec![None; inputs.len()];
+        let mut pending = FuturesUnordered::new();
+        for (position, (spec, cached, index, key)) in inputs.into_iter().enumerate() {
+            let injector = self.clone();
+            let (wrapper, module) = (wrapper.clone(), module.clone());
+            let (context, storage) = (context.clone(), storage.clone());
+            let (inquirer, id) = (inquirer.cloned(), id.map(str::to_owned));
+            let signal = signal.cloned();
+            let local = edges.map(|queue| DeferredEdges::new(queue.owner.clone()));
+            pending.push(async move {
+                let value = injector.resolveParam(&wrapper, &module, &spec, cached,
+                    &context, &storage, inquirer.as_ref(), id.as_deref(), index,
+                    key.as_deref(), signal.as_ref(), local.as_ref()).await;
+                (position, value, local)
+            });
+        }
+        while let Some((index, result, local)) = pending.next().await {
+            match result {
+                Ok(value) => output[index] = value,
+                Err(error) => {
+                    self.releaseDetachedWrappersOnSettle(module, pending).await;
+                    return Err(error);
+                }
+            }
+            if let (Some(queue), Some(local)) = (edges, local) {
+                queue.edges.lock().unwrap().extend(local.edges.into_inner().unwrap());
+            }
+        }
+        Ok(output)
+    }
+    // The sibling futures own their cleanup guards. A staged graph cannot
+    // escape its transaction, and an executor-free caller must drive its own
+    // work. On a published graph retain a read lease until the final drop.
+    async fn releaseDetachedWrappersOnSettle<F>(
+        &self, module: &Module, mut pending: FuturesUnordered<F>,
+    ) where F: Future + Send + 'static, F::Output: Send {
+        if pending.is_empty() { return; }
+        if self.container.canDetachGraphRead()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+            && let Ok(graph) = self.container.tryGraphReadForModule(module)
+        {
+            runtime.spawn(async move {
+                let _graph = graph;
+                while pending.next().await.is_some() {}
+            });
+        } else {
+            while pending.next().await.is_some() {}
+        }
+    }
+    fn hasDenseCtorMetadata(items: &[Option<Arc<InstanceWrapper>>], expected: usize) -> bool {
+        items.len() == expected && items.iter().all(Option::is_some)
     }
     pub async fn resolveSingleParam(
         &self,
@@ -1935,6 +2126,7 @@ impl Injector {
             wrapper,
             module,
             spec,
+            None,
             context,
             &storage,
             inquirer,
@@ -1954,6 +2146,7 @@ impl Injector {
         wrapper: &Arc<InstanceWrapper>,
         module: &Arc<Module>,
         spec: &DependencySpec,
+        cached: Option<Arc<InstanceWrapper>>,
         context: &ContextId,
         owner_storage: &ContextId,
         inquirer: Option<&Arc<InstanceWrapper>>,
@@ -1963,7 +2156,15 @@ impl Injector {
         parent_signal: Option<&Arc<SettlementSignal>>,
         edges: Option<&DeferredEdges>,
     ) -> Result<Option<Instance>, String> {
-        if Self::isInquirer(&spec.token) {
+        let inject_parent = match cached.as_ref() {
+            Some(item) if Self::isInquirerToken(&spec.token)
+                && item.token == spec.token && !item.isDetached()
+                && module.getProviderByKey(&spec.token)
+                    .is_some_and(|current| Arc::ptr_eq(item, &current)) =>
+                Self::isInquirerRequest(item, inquirer),
+            _ => Self::isInquirer(&spec.token, inquirer),
+        };
+        if inject_parent {
             self.addDependencyMetadata(
                 wrapper,
                 None,
@@ -1972,9 +2173,11 @@ impl Injector {
                     key: property.map(str::to_owned),
                     ..Default::default()
                 },
+                spec.property_symbol,
             );
             return Ok(self.resolveInquirerInstance(
                 wrapper,
+                spec,
                 inquirer,
                 context,
                 owner_storage,
@@ -1986,12 +2189,19 @@ impl Injector {
             key: property.map(str::to_owned),
             ..Default::default()
         };
-        let Some((host, dependency)) =
-            self.resolveComponentWrapper(module, wrapper, spec, &dependency_context)?
-        else {
-            return Ok(None);
+        let prepared = cached.and_then(|target| {
+            Self::validatePreparedDependency(module, wrapper, spec, target)
+        });
+        let (host, dependency) = match prepared {
+            Some(link) => link,
+            None => {
+                let Some(link) = self.resolveSingleParamWrapper(wrapper, module, Some(spec), &dependency_context)? else {
+                    return Ok(None);
+                };
+                link
+            }
         };
-        let (host, dependency) = match self.getAliasedWrapper(&host, &dependency) {
+        let (host, dependency) = match self.require_alias_target(&host, &dependency) {
             Ok(link) => link,
             Err(_) if spec.optional && !Self::isLoadOfFoundDependency(true, context) => {
                 return Ok(None);
@@ -2006,6 +2216,7 @@ impl Injector {
         let (resolution, target_storage) = self.getEffectiveResolutionContext(
             wrapper,
             &dependency,
+            inquirer,
             context,
             owner_storage,
             inquirerId,
@@ -2040,7 +2251,7 @@ impl Injector {
             }
             return Ok(Some(reference));
         }
-        if self.shouldInjectDurablePayload(&dependency, wrapper, inquirer, context, owner_storage) {
+        if self.shouldInjectDurablePayload(&dependency, wrapper, inquirer, context) {
             return Ok(context.payload());
         }
         let (edge, slot) = self.deferred_edge(
@@ -2098,12 +2309,12 @@ impl Injector {
             Err(error) => Err(error),
         }
     }
-    // Rust does not fabricate an uninitialised parent object. INQUIRER
-    // yields a resolved instance only from the exact parent scope, and does
-    // not create a new slot. A pending parent remains absent.
+    // INQUIRER may observe the parent's explicitly allocated shell while
+    // construction is pending. Never create a second parent or expose raw memory.
     fn resolveInquirerInstance(
         &self,
         wrapper: &InstanceWrapper,
+        spec: &DependencySpec,
         inquirer: Option<&Arc<InstanceWrapper>>,
         context: &ContextId,
         owner_storage: &ContextId,
@@ -2116,8 +2327,9 @@ impl Injector {
             if !wrapper.isTransient() {
                 return None;
             }
-            let suffix = format!(":{}", parent.runtime_inquirer_id());
-            Some(owner_inquirer_id?.strip_suffix(&suffix)?)
+            let id = owner_inquirer_id?;
+            let root = parent.runtime_inquirer_id();
+            Some(if id == root.as_str() { id } else { id.strip_suffix(&format!(":{root}"))? })
         } else {
             if parent.isDependencyTreeStatic() {
                 effective = STATIC_CONTEXT.clone();
@@ -2125,37 +2337,69 @@ impl Injector {
             None
         };
         let host = parent.lookup(&effective, parent_id)?;
+        // Bind to this exact host generation. No recursive construction and
+        // no strong cycle, even when the parent has no allocatable prototype.
+        if let Some(factory) = &spec.deferred {
+            let slot = host.lock().unwrap();
+            if (!slot.isPending && !slot.isResolved) || slot.deferredState.failure().is_some() {
+                return None;
+            }
+            drop(slot);
+            let binding = ForwardHost::new(&effective, parent_id.map(str::to_owned), &host);
+            return Some(factory(Arc::downgrade(parent), Some(binding)));
+        }
+        let has_shell = self.prototypePlan(parent).is_some() || Self::propertyPrototype(parent).is_some();
         let slot = host.lock().unwrap();
-        if slot.isResolved && slot.deferredState.failure().is_none() {
+        if (slot.isResolved || (slot.isPending && has_shell)) && slot.deferredState.failure().is_none() {
             slot.instance.clone()
         } else {
             None
         }
     }
-    fn isInquirer(token: &InjectionToken) -> bool {
-        *token == InjectionToken::named(crate::injector::INQUIRER)
+    fn isInquirerToken(token: &InjectionToken) -> bool {
+        matches!(token, InjectionToken::String(name) if name == crate::injector::INQUIRER)
+    }
+    fn isInquirer(token: &InjectionToken, parent: Option<&Arc<InstanceWrapper>>) -> bool {
+        parent.is_some() && Self::isInquirerToken(token)
+    }
+    fn isInquirerRequest(item: &InstanceWrapper, parent: Option<&Arc<InstanceWrapper>>) -> bool {
+        parent.is_some() && item.isTransient() && item.name == crate::injector::INQUIRER
     }
     fn isLoadOfFoundDependency(isFound: bool, context: &ContextId) -> bool {
         isFound && *context != *STATIC_CONTEXT
     }
+    fn getEffectiveInquirer<'a>(
+        wrapper: &'a Arc<InstanceWrapper>,
+        dependency: &InstanceWrapper,
+        parent: Option<&'a Arc<InstanceWrapper>>,
+    ) -> &'a Arc<InstanceWrapper> {
+        // Propagate the consumer through transient chains without writing a
+        // root pointer on the shared wrapper during concurrent requests.
+        if dependency.isTransient() && wrapper.isTransient() {
+            parent.unwrap_or(wrapper)
+        } else {
+            wrapper
+        }
+    }
     fn getEffectiveInquirerId(
-        &self,
         wrapper: &InstanceWrapper,
         dependency: &InstanceWrapper,
+        consumer: &InstanceWrapper,
+        storage: &ContextId,
         inquirerId: Option<&str>,
     ) -> Option<String> {
         if !dependency.isTransient() {
             return None;
         }
-        let id = wrapper.runtime_inquirer_id();
-        if wrapper.isTransient()
-            && let Some(parent) = inquirerId
-        {
-            // Carry the complete transient chain; two consumers of the same
-            // transient provider must not share its nested transient instance.
-            return Some(format!("{parent}:{id}"));
+        if *storage == *STATIC_CONTEXT && wrapper.isTransient() {
+            if let Some(parent) = inquirerId {
+                return Some(format!("{parent}:{}", Self::getInquirerId(wrapper)));
+            }
+            if !std::ptr::eq(wrapper, consumer) {
+                return Some(format!("{}:{}", Self::getInquirerId(consumer), Self::getInquirerId(wrapper)));
+            }
         }
-        Some(id)
+        Some(Self::getInquirerId(consumer))
     }
     fn getTransientAncestorId(
         &self,
@@ -2190,6 +2434,7 @@ impl Injector {
         &self,
         wrapper: &Arc<InstanceWrapper>,
         dependency: &InstanceWrapper,
+        parent: Option<&Arc<InstanceWrapper>>,
         context: &ContextId,
         owner_storage: &ContextId,
         inquirer_id: Option<&str>,
@@ -2210,11 +2455,14 @@ impl Injector {
                 storage = owner_storage.clone();
             }
         }
+        let consumer = Self::getEffectiveInquirer(wrapper, dependency, parent);
         let resolution = Self::createResolutionContext(
             &request,
-            Some(wrapper.clone()),
+            Some(consumer.clone()),
             self.getTransientAncestorId(wrapper, dependency, &storage, inquirer_id)
-                .or_else(|| self.getEffectiveInquirerId(wrapper, dependency, inquirer_id)),
+                .or_else(|| Self::getEffectiveInquirerId(
+                    wrapper, dependency, consumer, &storage, inquirer_id,
+                )),
         );
         (resolution, storage)
     }
@@ -2235,22 +2483,24 @@ impl Injector {
         dependent: &InstanceWrapper,
         parentInquirer: Option<&Arc<InstanceWrapper>>,
         context: &ContextId,
-        owner_storage: &ContextId,
     ) -> bool {
         if dependency.token != InjectionToken::named(crate::router::REQUEST)
             || context.payload().is_none()
         {
             return false;
         }
-        if owner_storage != context && *owner_storage != *STATIC_CONTEXT {
-            return true;
-        }
         let host = if dependent.isTransient() {
             parentInquirer.map(Arc::as_ref)
         } else {
             Some(dependent)
         };
-        host.is_some_and(|host| self.getContextId(host, context) != *context)
+        host.is_some_and(|host| self.resolveParentContext(host, context) != *context)
+    }
+    fn hasCompletePropertiesMetadata(
+        properties: &[PropertyDependencySpec],
+        metadata: &[super::instance_wrapper::PropertyMetadata],
+    ) -> bool {
+        properties.iter().all(|property| metadata.iter().any(|item| item.symbol == property.dependency.property_symbol && (item.symbol.is_some() || item.key == property.key)))
     }
     pub async fn resolveProperties(
         &self,
@@ -2291,31 +2541,22 @@ impl Injector {
         parent_signal: Option<&Arc<SettlementSignal>>,
         edges: Option<&DeferredEdges>,
     ) -> Result<Vec<ResolvedProperty>, String> {
-        join_all(
-            self.reflectProperties(wrapper)
-                .into_iter()
-                .map(|prop| async move {
-                    let value = self
-                        .resolveParam(
-                            wrapper,
-                            module,
-                            &prop.dependency,
-                            context,
-                            owner_storage,
-                            inquirer,
-                            inquirerId,
-                            None,
-                            Some(&prop.key),
-                            parent_signal,
-                            edges,
-                        )
-                        .await?;
-                    Ok((prop.setter, value))
-                }),
-        )
-        .await
-        .into_iter()
-        .collect()
+        // Standard useFactory has no property specs. A native factory may
+        // explicitly supply setters for its result, just like a class.
+        let properties = self.reflectProperties(wrapper);
+        let snapshot = (*context != *STATIC_CONTEXT && !properties.is_empty())
+            .then(|| wrapper.getPropertiesMetadata())
+            .filter(|items| Self::hasCompletePropertiesMetadata(&properties, items));
+        let mut setters = Vec::with_capacity(properties.len());
+        let inputs = properties.into_iter().map(|prop| {
+            let cached = snapshot.as_ref().and_then(|items| items.iter()
+                .find(|item| item.symbol == prop.dependency.property_symbol && (item.symbol.is_some() || item.key == prop.key)).map(|item| item.wrapper.clone()));
+            setters.push(prop.setter);
+            (prop.dependency, cached, None, Some(prop.key))
+        }).collect();
+        let values = self.resolveBatch(wrapper, module, context, owner_storage, inquirer,
+            inquirerId, parent_signal, edges, inputs).await?;
+        Ok(setters.into_iter().zip(values).collect())
     }
     pub fn applyProperties(
         &self,
@@ -2334,14 +2575,63 @@ impl Injector {
         wrapper: &Arc<InstanceWrapper>,
         instances: Vec<Option<Instance>>,
     ) -> Result<Instance, String> {
+        let shell = self.prototypePlan(wrapper).map(|plan| (plan, (plan.allocate)()));
+        self.instantiateWithPrototype(wrapper, instances, shell).await
+    }
+    async fn instantiateWithPrototype(
+        &self,
+        wrapper: &Arc<InstanceWrapper>,
+        instances: Vec<Option<Instance>>,
+        shell: Option<(&super::container::PrototypePlan, Instance)>,
+    ) -> Result<Instance, String> {
         let constructor = wrapper
             .native_constructor()
             .ok_or_else(|| format!("native constructor not registered for {}", wrapper.name))?;
         let value = (constructor.factory)(instances).await?;
+        let value = if let Some((plan, shell)) = shell {
+            (plan.initialize)(&shell, &value)?;
+            shell
+        } else {
+            value
+        };
         Ok(match &self.instanceDecorator {
             Some(decorate) => decorate(value),
             None => value,
         })
+    }
+    /// Collection overload for callers that only have the prototype or an
+    /// earlier wrapper. Look up the current registration before resolving it.
+    pub async fn loadPerContextFromCollection(
+        &self,
+        instance: &Instance,
+        module: &Arc<Module>,
+        collection: HostCollection,
+        context: &ContextId,
+        wrapper: Option<&Arc<InstanceWrapper>>,
+    ) -> Result<Instance, String> {
+        let _graph = self.container.tryGraphReadForModule(module)?;
+        let target = if let Some(wrapper) = wrapper {
+            module.getWrapper(&wrapper.token, collection).ok_or("instance not registered in module collection")?
+        } else {
+            let token = InjectionToken::Type(crate::helpers::class_ref_registry::getClassRef(instance));
+            module.getWrapper(&token, collection).or_else(|| {
+                let entries = match collection {
+                    HostCollection::Providers => module.providers(),
+                    HostCollection::Controllers => module.controllers(),
+                    HostCollection::Injectables => module.injectables(),
+                    HostCollection::Middlewares => module.middlewares(),
+                };
+                entries.into_iter().map(|(_, item)| item).find(|item| {
+                    !item.isAlias() && !item.isDetached()
+                        && item.lookup(&STATIC_CONTEXT, None).is_some_and(|host| {
+                            host.lock().unwrap().instance.as_ref().is_some_and(|v| Arc::ptr_eq(v, instance))
+                        })
+                })
+            }).ok_or("instance not registered in module collection")?
+        };
+        let result = self.loadPerContext(&target, module, context).await?;
+        self.waitForContextDeferredLoads(context).await?;
+        Ok(result)
     }
     pub async fn loadPerContext(
         &self,
@@ -2395,14 +2685,18 @@ impl Injector {
         inquirer: Option<Arc<InstanceWrapper>>,
         enhancers: Vec<Arc<InstanceWrapper>>,
     ) -> Result<(), String> {
-        join_all(enhancers.into_iter().map(|enhancer| {
-            let inquirer = inquirer.clone();
-            async move { self.loadEnhancer(module, context, inquirer, enhancer).await }
-        }))
-        .await
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()
-        .map(|_| ())
+        let mut pending: FuturesUnordered<_> = enhancers.into_iter().map(|enhancer| {
+            let injector = self.clone();
+            let (owner, request, consumer) = (module.clone(), context.clone(), inquirer.clone());
+            async move { injector.loadEnhancer(&owner, &request, consumer, enhancer).await }
+        }).collect();
+        while let Some(result) = pending.next().await {
+            if let Err(error) = result {
+                self.releaseDetachedWrappersOnSettle(module, pending).await;
+                return Err(error);
+            }
+        }
+        Ok(())
     }
     fn enhancer_owner(&self, module: &Arc<Module>, enhancer: &Arc<InstanceWrapper>) -> Arc<Module> {
         let owns = |m: &Module| {
@@ -2434,9 +2728,10 @@ impl Injector {
         // global pipeline resolves them once in its own request context;
         // avoid a duplicate controller-specific transient construction.
         let application_enhancer = enhancer.enhancer_subtype().is_some()
-            && matches!(&enhancer.token, InjectionToken::String(name) if name.split_once(" (native:").is_some_and(|(key, _)| crate::constants::ENHANCER_TOKEN_TO_SUBTYPE_MAP.iter().any(|(token, _)| *token == key)))
+            && matches!(&enhancer.token, InjectionToken::String(name) if name.split_once(" (UUID: ").is_some_and(|(key, _)| crate::constants::ENHANCER_TOKEN_TO_SUBTYPE_MAP.iter().any(|(token, _)| *token == key)))
             && owner
                 .getProviderByKey(&enhancer.token)
+                .or_else(|| owner.getWrapper(&enhancer.token, HostCollection::Injectables))
                 .is_some_and(|w| Arc::ptr_eq(&w, &enhancer));
         if application_enhancer {
             return Ok(());
@@ -2445,52 +2740,238 @@ impl Injector {
             .await
             .map(|_| ())
     }
-    fn getTokenName(token: &InjectionToken) -> String {
+    fn getTokenName(token: &InjectionToken, module: &Module) -> String {
         match token {
             InjectionToken::String(name) => name.clone(),
-            _ => format!("{token:?}"),
+            InjectionToken::Symbol(id) => format!("Symbol({id})"),
+            InjectionToken::Type(_) => token.reflectedName().map(crate::helpers::messages::shortClassName).map(str::to_owned)
+                .or_else(|| module.getProviderByKey(token)
+                    .map(|provider| provider.name.clone())
+                    .filter(|name| !name.is_empty()))
+                .unwrap_or_else(|| format!("{token:?}")),
         }
     }
-    fn printResolvingDependenciesLog(token: &InjectionToken, wrapper: &InstanceWrapper) {
+    fn printResolvingDependenciesLog(token: &InjectionToken, wrapper: &InstanceWrapper, module: &Module) {
         if super::helpers::is_debug_mode_util::isDebugMode() {
-            eprintln!(
-                "[Injector] Resolving dependency {} in provider {}",
-                Self::getTokenName(token),
-                wrapper.name
-            );
+            let name = Self::getTokenName(token, module);
+            let dependent = if wrapper.name.is_empty() {
+                "unknown"
+            } else if matches!(&wrapper.token, InjectionToken::Type(_)) {
+                crate::helpers::messages::shortClassName(&wrapper.name)
+            } else {
+                wrapper.name.as_str()
+            };
+            let alias = if dependent == name { " (alias)" } else { "" };
+            nest_common::Logger::new("Injector").log(format!(
+                "Resolving dependency {name} in the {dependent} provider{alias}"
+            ));
         }
     }
     fn printLookingForProviderLog(token: &InjectionToken, module: &Module) {
         if super::helpers::is_debug_mode_util::isDebugMode() {
-            eprintln!(
-                "[Injector] Looking for {} in {}",
-                Self::getTokenName(token),
-                module.name()
-            );
+            nest_common::Logger::new("Injector").log(format!(
+                "Looking for {} in {}",
+                Self::getTokenName(token, module),
+                crate::helpers::messages::shortClassName(&module.name())
+            ));
         }
     }
     fn printFoundInModuleLog(token: &InjectionToken, module: &Module) {
         if super::helpers::is_debug_mode_util::isDebugMode() {
-            eprintln!(
-                "[Injector] Found {} in {}",
-                Self::getTokenName(token),
-                module.name()
-            );
+            nest_common::Logger::new("Injector").log(format!(
+                "Found {} in {}",
+                Self::getTokenName(token, module),
+                crate::helpers::messages::shortClassName(&module.name())
+            ));
         }
     }
     fn getContextId(&self, wrapper: &InstanceWrapper, context: &ContextId) -> ContextId {
-        if wrapper.isDependencyTreeStatic() && !wrapper.isTransient() {
+        if !wrapper.isTransient() && wrapper.isDependencyTreeStatic() {
+            // A strategy observes the lookup even for singleton dependencies.
+            // The static wrapper still stores exactly one instance, independent
+            // of which tenant the strategy selected for the request.
+            if *context != *STATIC_CONTEXT {
+                context.getParent(&HostComponentInfo {
+                    token: wrapper.token.clone(),
+                    isTreeDurable: false,
+                });
+            }
             return STATIC_CONTEXT.clone();
         }
-        if !wrapper.isTransient() && wrapper.isDependencyTreeDurable() {
-            context
-                .getParent(&HostComponentInfo {
-                    token: wrapper.token.clone(),
-                    isTreeDurable: true,
-                })
-                .unwrap_or_else(|| context.clone())
-        } else {
-            context.clone()
+        self.resolveParentContext(wrapper, context)
+    }
+    fn resolveParentContext(&self, wrapper: &InstanceWrapper, context: &ContextId) -> ContextId {
+        // A custom strategy receives non-durable hosts too. It decides
+        // whether to return the request itself or a parent context.
+        context.getParent(&HostComponentInfo {
+            token: wrapper.token.clone(),
+            isTreeDurable: !wrapper.isTransient() && wrapper.isDependencyTreeDurable(),
+        }).unwrap_or_else(|| context.clone())
+    }
+}
+
+#[cfg(test)]
+mod review_contracts {
+    use super::*;
+
+    fn injector() -> Injector {
+        Injector::new(Arc::new(NestContainer::new(None, Default::default())))
+    }
+    fn wrapper(name: &str, scope: Scope) -> Arc<InstanceWrapper> {
+        let mut m = InstanceWrapperMetadata::new(InjectionToken::named(name), name);
+        m.scope = scope;
+        InstanceWrapper::new(m)
+    }
+
+    #[test]
+    fn transient_inquirer_predicates_and_dense_metadata_match_context() {
+        let parent = wrapper("parent", Scope::DEFAULT);
+        let consumer = wrapper("child", Scope::TRANSIENT);
+        let marker = wrapper(crate::injector::INQUIRER, Scope::TRANSIENT);
+        let token = &marker.token;
+        assert!(!Injector::isInquirer(token, None));
+        assert!(Injector::isInquirer(token, Some(&parent)));
+        assert!(!Injector::isInquirer(&consumer.token, Some(&parent)));
+        assert!(!Injector::isInquirerRequest(&marker, None));
+        assert!(Injector::isInquirerRequest(&marker, Some(&parent)));
+        assert!(!Injector::isInquirerRequest(
+            &wrapper(crate::injector::INQUIRER, Scope::REQUEST),
+            Some(&parent)
+        ));
+        assert!(Arc::ptr_eq(
+            Injector::getEffectiveInquirer(&consumer, &marker, Some(&parent)),
+            &parent
+        ));
+        assert!(Arc::ptr_eq(
+            Injector::getEffectiveInquirer(&consumer, &marker, None),
+            &consumer
+        ));
+        assert!(Arc::ptr_eq(
+            Injector::getEffectiveInquirer(&consumer, &parent, Some(&parent)),
+            &consumer
+        ));
+        assert!(!Injector::isLoadOfFoundDependency(true, &STATIC_CONTEXT));
+        assert!(!Injector::isLoadOfFoundDependency(false, &ContextId::new()));
+        assert!(Injector::isLoadOfFoundDependency(true, &ContextId::new()));
+        assert!(Injector::hasDenseCtorMetadata(&[Some(parent.clone())], 1));
+        assert!(!Injector::hasDenseCtorMetadata(&[Some(parent), None], 2));
+        assert!(!Injector::hasDenseCtorMetadata(&[], 1));
+    }
+
+    #[test]
+    fn constructor_and_symbol_metadata_do_not_conflate_labels_with_identity() {
+        let injector = injector();
+        let host = wrapper("host", Scope::DEFAULT);
+        let a = InjectionToken::named("db");
+        let b = InjectionToken::Symbol(8);
+        let mut ctor = NativeConstructor::sync(
+            vec![
+                DependencySpec::required(a.clone()),
+                DependencySpec::optional(b.clone()).selfDeclared(),
+            ],
+            |_| panic!("metadata inspection must not instantiate"),
+        );
+        ctor.properties.push(PropertyDependencySpec {
+            key: "same".into(),
+            dependency: DependencySpec::required(a.clone()).withPropertySymbol(7),
+            setter: Arc::new(|_, _| panic!("metadata inspection must not inject")),
+        });
+        host.set_native_constructor(ctor);
+        assert_eq!(injector.reflectConstructorParams(&host), [a, b.clone()]);
+        assert_eq!(injector.reflectOptionalParams(&host), [1]);
+        assert_eq!(injector.reflectSelfParams(&host), [(1, b)]);
+        let deps = injector.getFactoryProviderDependencies(&host);
+        assert!(!deps[0].optional && deps[1].optional);
+        let properties = injector.reflectProperties(&host);
+        assert_eq!(properties.len(), 1);
+        for (symbol, key, expected) in [
+            (None, "same", false),
+            (Some(8), "same", false),
+            (Some(7), "other", true),
+        ] {
+            let cached = PropertyMetadata {
+                key: key.into(),
+                symbol,
+                wrapper: host.clone(),
+            };
+            assert_eq!(
+                Injector::hasCompletePropertiesMetadata(&properties, &[cached]),
+                expected
+            );
         }
+    }
+
+    #[test]
+    fn injector_log_messages_and_once_per_class_warning() {
+        // Keep NEST_DEBUG and global Logger changes in this probe process only.
+        const CHILD: &str = "NESTRS_INJECTOR_LOG_PROBE";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("injector_log_messages_and_once_per_class_warning")
+                .arg("--nocapture")
+                .env(CHILD, "1")
+                .env("NEST_DEBUG", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        struct Capture(Mutex<Vec<String>>);
+        impl nest_common::LoggerService for Capture {
+            fn write(&self, entry: nest_common::LogEntry) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(entry.message.as_str().unwrap().into());
+            }
+        }
+        struct Orders;
+        struct Database;
+        let injector = injector();
+        let module = Module::new::<Orders>("Orders");
+        let token = module.addProvider(crate::injector::module::ProviderRegistration::class::<
+            Database,
+        >("Database", Scope::DEFAULT, None));
+        let host = module.getProviderByKey(&token).unwrap();
+        host.set_native_metadata(vec![
+            nest_common::contracts::metadata::NativeMetadataEntry {
+                key: "nest:missing_constructor_param".into(),
+                method: None,
+                value: nest_common::MetadataValue::Number(2.),
+            },
+        ]);
+        let capture = Arc::new(Capture(Mutex::new(Vec::new())));
+        nest_common::Logger::overrideLogger(Some(capture.clone()));
+        assert_eq!(
+            Injector::getTokenName(&InjectionToken::Symbol(9), &module),
+            "Symbol(9)"
+        );
+        assert_eq!(
+            Injector::getTokenName(&InjectionToken::named("app::db"), &module),
+            "app::db"
+        );
+        Injector::printResolvingDependenciesLog(&token, &host, &module);
+        Injector::printLookingForProviderLog(&token, &module);
+        Injector::printFoundInModuleLog(&token, &module);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| injector.warnOnMissingDecoratorMetadata(&host));
+            }
+        });
+        let entries = capture.0.lock().unwrap();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(
+            entries[0],
+            "Resolving dependency Database in the Database provider (alias)"
+        );
+        assert_eq!(entries[1], "Looking for Database in Orders");
+        assert_eq!(entries[2], "Found Database in Orders");
+        assert!(entries[3].contains("Database::new parameter 2"));
     }
 }

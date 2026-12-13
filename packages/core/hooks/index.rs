@@ -170,10 +170,10 @@ fn calls(
         .collect()
 }
 // Poll all hooks in a hierarchy level concurrently; no per-hook OS thread.
-async fn join_all(futures: Vec<HookFuture>) -> Vec<Result<(), String>> {
+async fn join_level(futures: Vec<HookFuture>, settle_all: bool) -> Vec<Result<(), String>> {
     let mut pending = futures.into_iter().map(Some).collect::<Vec<_>>();
     let mut results = vec![None; pending.len()];
-    poll_fn(|cx| {
+    let result = poll_fn(|cx| {
         let mut ready = true;
         for (i, future) in pending.iter_mut().enumerate() {
             if let Some(f) = future {
@@ -186,13 +186,41 @@ async fn join_all(futures: Vec<HookFuture>) -> Vec<Result<(), String>> {
                 }
             }
         }
+        // Start every peer, but do not wait for a blocked sibling after
+        // init/bootstrap failed. Shutdown must still collect every error.
+        if !settle_all {
+            if let Some(error) = results.iter().flatten().find_map(|result| result.as_ref().err()) {
+                return Poll::Ready(vec![Err(error.clone())]);
+            }
+        }
         if ready {
             Poll::Ready(results.iter_mut().map(|v| v.take().unwrap()).collect())
         } else {
             Poll::Pending
         }
     })
-    .await
+    .await;
+    // Like Promise.all, rejecting one startup hook must not cancel peers
+    // which already started. Never start the next hierarchy level on error.
+    if !settle_all && pending.iter().any(Option::is_some) {
+        let peers = async move {
+            futures_util::future::join_all(pending.into_iter().flatten()).await;
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(peers);
+        } else {
+            // A caller using a bare executor has no spawn handle. Only create
+            // this shared worker on the exceptional path, never per hook.
+            static WORKER: std::sync::OnceLock<std::io::Result<tokio::runtime::Runtime>> =
+                std::sync::OnceLock::new();
+            match WORKER.get_or_init(|| tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1).thread_name("nest-hooks").enable_all().build()) {
+                Ok(runtime) => { runtime.spawn(peers); }
+                Err(_) => peers.await,
+            }
+        }
+    }
+    result
 }
 pub(crate) async fn call_module(
     module: &Module,
@@ -256,7 +284,7 @@ pub(crate) async fn call_module_progress(
             .iter()
             .flat_map(|w| calls(w, phase, signal.clone(), progress))
             .collect();
-        for result in join_all(futures).await {
+        for result in join_level(futures, phase.teardown()).await {
             if let Err(error) = result {
                 if phase.teardown() {
                     logger(&format!("lifecycle teardown: {error}"));
@@ -270,7 +298,7 @@ pub(crate) async fn call_module_progress(
         }
     }
     if let Some(module_wrapper) = module.getProviderByKey(module.metatype()) {
-        for result in join_all(calls(&module_wrapper, phase, signal, progress)).await {
+        for result in join_level(calls(&module_wrapper, phase, signal, progress), phase.teardown()).await {
             if let Err(error) = result {
                 if phase.teardown() {
                     logger(&format!("module teardown: {error}"));

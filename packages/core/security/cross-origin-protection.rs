@@ -44,13 +44,13 @@ pub fn evaluateCrossOriginRequest(
     if matches!(request.method.as_str(), "GET" | "HEAD" | "OPTIONS") {
         return Allowed(SafeMethod);
     }
-    if let Some(site) = request.secFetchSite.as_deref() {
+    if let Some(site) = request.secFetchSite.as_deref().filter(|s| !s.is_empty()) {
         if ["same-origin", "none"].contains(&site) {
             return Allowed(SameOrigin);
         }
         return exemptOr(request, exemptions, CrossOriginSecFetchSite);
     }
-    let Some(origin) = request.origin.as_deref() else {
+    let Some(origin) = request.origin.as_deref().filter(|s| !s.is_empty()) else {
         return Allowed(NoBrowserHeaders);
     };
     if request
@@ -70,89 +70,61 @@ fn exemptOr(
     if exemptions.isExcluded.is_some_and(|f| f()) {
         return CrossOriginDecision::Allowed(CrossOriginAllowedReason::Excluded);
     }
-    if let Some(origin) = req
-        .origin
-        .as_deref()
-        .and_then(|origin| normalizeTrustedOrigin(origin).ok())
-        && exemptions
-            .trustedOrigins
-            .is_some_and(|s| s.contains(&origin))
+    // Only configured origins are canonicalized. Compare the browser header verbatim.
+    if let Some(origin) = req.origin.as_deref()
+        && exemptions.trustedOrigins.is_some_and(|s| s.contains(origin))
     {
         return CrossOriginDecision::Allowed(CrossOriginAllowedReason::TrustedOrigin);
     }
     CrossOriginDecision::Denied(reason)
 }
-// Conservative ASCII HTTP(S) authority parser. Reject ambiguous encodings and credentials.
-fn authority(s: &str) -> Option<(String, Option<u16>)> {
-    if s.is_empty()
-        || s.bytes()
-            .any(|b| !b.is_ascii_graphic() || b"@%/?#\\,*".contains(&b))
-    {
-        return None;
-    }
-    let (host, port) = if let Some(rest) = s.strip_prefix('[') {
-        let (ip, tail) = rest.split_once(']')?;
-        let parsed = ip.parse::<std::net::Ipv6Addr>().ok()?;
-        let port = if tail.is_empty() {
-            None
-        } else {
-            Some(tail.strip_prefix(':')?)
-        };
-        (format!("[{parsed}]"), port)
-    } else {
-        let (h, p) = s.split_once(':').map_or((s, None), |(h, p)| (h, Some(p)));
-        if h.is_empty()
-            || h.len() > 253
-            || h.strip_suffix('.').unwrap_or(h).split('.').any(|l| {
-                l.is_empty()
-                    || l.len() > 63
-                    || l.starts_with('-')
-                    || l.ends_with('-')
-                    || !l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            })
-        {
-            return None;
-        }
-        (h.to_ascii_lowercase(), p)
-    };
-    let port = match port {
-        None => None,
-        Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => Some(p.parse().ok()?),
-        _ => return None,
-    };
-    Some((host, port))
-}
-fn default_port(scheme: &str) -> Option<u16> {
-    match scheme {
-        "http" => Some(80),
-        "https" => Some(443),
-        _ => None,
-    }
-}
+/// Parse browser origins with WHATWG host normalization (IDNA, IPv6 and default ports).
+/// Validate the original spelling before parsing: URL parsers can erase paths.
 pub fn normalizeTrustedOrigin(origin: &str) -> Result<String, String> {
-    let (scheme, host) = origin.split_once("://").ok_or("invalid trusted origin")?;
-    let scheme = scheme.to_ascii_lowercase();
-    let default = default_port(&scheme).ok_or("only http/https origins supported")?;
-    let (h, p) = authority(host).ok_or("invalid trusted origin authority")?;
-    Ok(match p {
-        Some(p) if p != default => format!("{scheme}://{h}:{p}"),
-        _ => format!("{scheme}://{h}"),
-    })
+    normalize_origin(origin, false)
+}
+
+fn normalize_origin(origin: &str, strict: bool) -> Result<String, String> {
+    let fail = |reason: &str| format!("Invalid trusted origin \"{origin}\": {reason}.");
+    if origin.is_empty() {
+        return Err(fail("expected a non-empty string"));
+    }
+    let invalid = || fail("expected \"scheme://host[:port]\", without a path, query string or fragment");
+    let (scheme, authority) = origin.split_once("://").ok_or_else(invalid)?;
+    if !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !scheme.bytes().all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b))
+        || authority.is_empty() || authority.contains(['/', '?', '#', '\\'])
+        || (strict && authority.chars().any(char::is_whitespace)) {
+        return Err(invalid());
+    }
+    let parsed = url::Url::parse(origin).map_err(|_| fail("expected \"scheme://host[:port]\""))?;
+    let host = parsed.host_str().filter(|s| !s.is_empty()).ok_or_else(|| fail("a host is required"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() || (strict && authority.contains('@')) {
+        return Err(fail("credentials are not allowed"));
+    }
+    if host.contains('*') {
+        return Err(fail("wildcards are not supported, list each origin"));
+    }
+    if strict && (host.ends_with("..") || host.contains(',')) {
+        return Err(fail("invalid host"));
+    }
+    Ok(format!("{}://{}", parsed.scheme(), &parsed[url::Position::BeforeHost..url::Position::AfterPort]))
 }
 fn originMatchesHost(origin: &str, host: &str) -> bool {
-    let Ok(origin) = normalizeTrustedOrigin(origin) else {
-        return false;
+    let Ok(normalized) = normalize_origin(origin, true) else { return false };
+    let Some((scheme, authority)) = normalized.split_once("://") else { return false };
+    if authority.eq_ignore_ascii_case(host) {
+        return true;
+    }
+    let port = match scheme {
+        "http" => ":80",
+        "https" => ":443",
+        _ => return false,
     };
-    let Some((scheme, origin)) = origin.split_once("://") else {
-        return false;
-    };
-    let Some((oh, op)) = authority(origin) else {
-        return false;
-    };
-    let Some((rh, rp)) = authority(host) else {
-        return false;
-    };
-    oh == rh && op.or_else(|| default_port(scheme)) == rp.or_else(|| default_port(scheme))
+    host.strip_suffix(port).is_some_and(|name| {
+        name.eq_ignore_ascii_case(authority)
+            && (authority.ends_with(']') || !authority.contains(':'))
+    })
 }
 pub use nest_common::contracts::csrf_options::{CsrfProtectionOptions, ExcludePredicate};
 #[derive(Clone)]
@@ -162,11 +134,42 @@ pub struct CrossOriginProtection {
     excludedRoutes: Vec<crate::middleware::utils::CompiledRoute>,
 }
 impl CrossOriginProtection {
+    /// Adapt a dynamically typed configuration callback while keeping the
+    /// normal Rust predicate strictly boolean. Only literal true exempts a request.
+    pub fn checkedExclude(
+        predicate: impl Fn(&HttpRequest) -> serde_json::Value + Send + Sync + 'static,
+    ) -> ExcludePredicate {
+        let warned = std::sync::atomic::AtomicBool::new(false);
+        std::sync::Arc::new(move |request| match predicate(request) {
+            serde_json::Value::Bool(excluded) => excluded,
+            serde_json::Value::Null => false,
+            _ => {
+                Self::onNonBooleanExcludeResult(&warned);
+                false
+            }
+        })
+    }
+    fn onNonBooleanExcludeResult(warned: &std::sync::atomic::AtomicBool) {
+        if !warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            nest_common::Logger::new("CrossOriginProtection").warn(
+                "The exclude predicate of enableCsrfProtection() must return a boolean. Protection remains enabled."
+            );
+        }
+    }
     pub fn new(options: CsrfProtectionOptions) -> Result<Self, String> {
+        Self::from_options(options, normalizeTrustedOrigin)
+    }
+    pub fn strict(options: CsrfProtectionOptions) -> Result<Self, String> {
+        Self::from_options(options, |value| normalize_origin(value, true))
+    }
+    fn from_options(
+        options: CsrfProtectionOptions,
+        normalize: fn(&str) -> Result<String, String>,
+    ) -> Result<Self, String> {
         let trustedOrigins = options
             .trustedOrigins
             .iter()
-            .map(|s| normalizeTrustedOrigin(s))
+            .map(|s| normalize(s))
             .collect::<Result<_, _>>()?;
         Ok(Self {
             trustedOrigins,
@@ -185,12 +188,8 @@ impl CrossOriginProtection {
         for route in &routes {
             if let Some(method) = route.method.as_deref()
                 && !crate::router::utils::isRequestMethodAll(Some(method))
-                && (method.is_empty()
-                    || !method.bytes().all(|b| {
-                        b.is_ascii_uppercase()
-                            || b.is_ascii_digit()
-                            || b"!#$%&'*+-.^_`|~".contains(&b)
-                    }))
+                && !crate::helpers::router_method_factory::REQUEST_METHOD_MAP
+                    .iter().any(|name| name.to_ascii_uppercase() == method)
             {
                 return Err(format!("invalid CSRF exclusion method {method:?}"));
             }

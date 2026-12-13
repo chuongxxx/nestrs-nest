@@ -1,6 +1,34 @@
 use crate::helpers::execution_context_host::{ContextArgument, ExecutionContextHost};
 pub use nest_common::contracts::guard::{Guard, GuardFuture};
 use std::{any::TypeId, sync::Arc};
+/// Marker types let a guard return a future or a stream without boxing either.
+pub enum Immediate {}
+pub enum Deferred {}
+pub enum Observable {}
+pub trait GuardResult<Kind> {
+    fn resolve(self) -> impl Future<Output = Result<bool, String>> + Send;
+}
+impl GuardResult<Immediate> for bool {
+    fn resolve(self) -> impl Future<Output = Result<bool, String>> + Send {
+        std::future::ready(Ok(self))
+    }
+}
+impl<F: Future<Output = Result<bool, String>> + Send> GuardResult<Deferred> for F {
+    fn resolve(self) -> impl Future<Output = Result<bool, String>> + Send {
+        self
+    }
+}
+impl<S: futures_util::Stream<Item = Result<bool, String>> + Send> GuardResult<Observable> for S {
+    async fn resolve(self) -> Result<bool, String> {
+        use futures_util::StreamExt;
+        let mut stream = std::pin::pin!(self);
+        let mut last = None;
+        while let Some(value) = stream.next().await {
+            last = Some(value?);
+        }
+        last.ok_or_else(|| "guard stream completed without emitting a value".into())
+    }
+}
 #[derive(Default)]
 pub struct GuardsConsumer;
 impl GuardsConsumer {
@@ -34,8 +62,17 @@ impl GuardsConsumer {
     ) -> ExecutionContextHost {
         ExecutionContextHost::new(args, instance, callback)
     }
-    pub async fn pickResult(&self, result: GuardFuture) -> Result<bool, String> {
-        crate::helpers::rethrow::invoke_callback(|| result).await?
+    pub async fn pickResult<K>(&self, result: impl GuardResult<K>) -> Result<bool, String> {
+        crate::helpers::rethrow::invoke_callback(|| result.resolve()).await?
+    }
+    /// Normalize a callback once at registration so mixed guard lists stay ordered.
+    pub fn fromCallback<K: 'static, R: GuardResult<K> + Send + 'static>(
+        guard: impl Fn(ExecutionContextHost) -> R + Send + Sync + 'static,
+    ) -> Guard {
+        Arc::new(move |context| {
+            let value = guard(context);
+            Box::pin(async move { value.resolve().await })
+        })
     }
     /// Native equivalent of an Observable<boolean> guard. Await completion
     /// and use the last emission (an empty source is an error, not approval).
@@ -60,15 +97,7 @@ impl GuardsConsumer {
         let guard = Arc::new(guard);
         Arc::new(move |context| {
             let guard = guard.clone();
-            Box::pin(async move {
-                use futures_util::StreamExt;
-                let mut stream = Box::pin(guard(context).await?);
-                let mut last = None;
-                while let Some(value) = stream.next().await {
-                    last = Some(value?);
-                }
-                last.ok_or_else(|| "guard stream completed without emitting a value".into())
-            })
+            Box::pin(async move { GuardResult::<Observable>::resolve(guard(context).await?).await })
         })
     }
 }

@@ -43,6 +43,9 @@ impl DemoController {
         "ok".into()
     }
 }
+fn service_key() -> NativeProvider {
+    NativeProvider::value(InjectionToken::named("KEY"), "key", Arc::new(String::from("Service")))
+}
 fn one() -> NativeProvider {
     NativeProvider::value(InjectionToken::named("SHARED"), "one", Arc::new(1i64))
 }
@@ -65,7 +68,7 @@ fn two() -> NativeProvider {
     NativeProvider::value(InjectionToken::named("SHARED"), "two", Arc::new(2i64))
 }
 #[derive(Default)]
-#[Module(providers=[Service,Scoped],custom_providers=[one(),named_service(),substituted_service()],controllers=[DemoController],exports=[Service,Scoped])]
+#[Module(providers=[Service,Scoped],custom_providers=[one(),service_key(),named_service(),substituted_service()],controllers=[DemoController],exports=[Service,Scoped])]
 struct ModuleA;
 #[derive(Default)]
 #[Module(custom_providers=[two()])]

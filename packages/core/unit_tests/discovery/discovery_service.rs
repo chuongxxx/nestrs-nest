@@ -80,6 +80,10 @@ fn module_discovery_and_metadata_filter() {
         include: vec![InjectionToken::of::<Root>()],
     });
     assert_eq!(discovery.getControllers(include, None).len(), 1);
+    let absent = DiscoveryOptions::Include(FilterByInclude { include: vec![InjectionToken::of::<Worker>()] });
+    assert!(discovery.getControllers(absent, None).is_empty());
+    let repeated = DiscoveryOptions::Include(FilterByInclude { include: vec![InjectionToken::of::<Root>(); 2] });
+    assert_eq!(discovery.getControllers(repeated, None).len(), 1);
 }
 
 #[test]

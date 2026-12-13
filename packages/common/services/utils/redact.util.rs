@@ -26,17 +26,50 @@ pub fn createRedactor(options: RedactOptions) -> Redactor {
             let normalized = path.replace('[', ".").replace(']', "");
             let parts: Vec<_> = normalized
                 .split('.')
-                .map(|part| part.trim_matches(['\'', '"']).to_owned())
+                .map(|part| part.trim().trim_matches(['\'', '"']).to_lowercase())
                 .filter(|part| !part.is_empty())
                 .collect();
             (!parts.is_empty()).then_some(parts)
         })
         .collect();
     Arc::new(move |value| {
-        for path in &paths {
-            redactPath(value, path, &options);
+        if !paths.is_empty() {
+            redactValue(value, &paths, &options, &mut Vec::new());
+            // Keep explicit array indexes and wildcards accepted by NestRS.
+            for path in &paths {
+                if path.iter().any(|key| key == "*" || key.parse::<usize>().is_ok()) {
+                    redactPath(value, path, &options);
+                }
+            }
         }
     })
+}
+
+fn redactValue(value: &mut Value, paths: &[Vec<String>], options: &RedactOptions, keys: &mut Vec<String>) {
+    match value {
+        Value::Object(fields) => fields.retain(|key, child| {
+            keys.push(key.to_lowercase());
+            let matched = paths.iter().any(|path| {
+                keys.ends_with(path)
+            });
+            if matched {
+                if !options.remove {
+                    *child = options.censor.clone();
+                }
+            } else {
+                redactValue(child, paths, options, keys);
+            }
+            keys.pop();
+            !matched || !options.remove
+        }),
+        // Nest compares dotted paths to property names, ignoring array positions.
+        Value::Array(items) => {
+            for item in items {
+                redactValue(item, paths, options, keys);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn redactPath(value: &mut Value, path: &[String], options: &RedactOptions) {
@@ -49,7 +82,7 @@ fn redactPath(value: &mut Value, path: &[String], options: &RedactOptions) {
             if wildcard {
                 values.clear();
             } else {
-                values.remove(key);
+                values.retain(|name, _| name.to_lowercase() != *key);
             }
         }
         Value::Object(values) if wildcard => {
@@ -58,7 +91,7 @@ fn redactPath(value: &mut Value, path: &[String], options: &RedactOptions) {
             }
         }
         Value::Object(values) => {
-            if let Some(child) = values.get_mut(key) {
+            for (_, child) in values.iter_mut().filter(|(name, _)| name.to_lowercase() == *key) {
                 redactChild(child, rest, options);
             }
         }

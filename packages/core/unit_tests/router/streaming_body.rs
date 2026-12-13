@@ -204,9 +204,108 @@ fn fetched_response_strips_connection_nominated_headers_and_merges_case_aliases(
         body: None,
         fetched: true,
     };
+    let fetch = crate::router::streaming_body::webResponseHeaders(&response);
+    assert_eq!(fetch["x-hop"], ["hidden"]);
+    assert!(!fetch.contains_key("connection"));
     let headers = getWebResponseHeaders(&response);
     assert_eq!(headers.len(), 1);
     assert_eq!(headers["x-value"], ["a", "b"]);
     response.fetched = false;
     assert!(getWebResponseHeaders(&response).contains_key("x-hop"));
+}
+
+#[test]
+fn disconnect_after_headers_stops_a_pending_read_once() {
+    use crate::router::streaming_body::toReadable;
+    use std::future::Future;
+    struct Hanging(Arc<AtomicUsize>);
+    impl BodySource for Hanging {
+        fn next(&mut self) -> ChunkFuture<'_> {
+            Box::pin(std::future::pending())
+        }
+        fn cancel(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let cancelled = Arc::new(AtomicUsize::new(0));
+    let req = HttpRequest::new("GET", "/events");
+    let lease = req.lifetime();
+    let body = StreamingBody::new(Hanging(cancelled.clone()));
+    let mut stream =
+        toReadable(openStreamingBody(&body).unwrap(), vec![10]).untilClosed(req.cancellation());
+    assert_eq!(block_on(stream.next()).unwrap(), Some(vec![10]));
+    let mut read = Box::pin(stream.next());
+    let mut ctx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(read.as_mut().poll(&mut ctx).is_pending());
+    drop(lease);
+    assert!(block_on(read).unwrap().is_none());
+    assert!(block_on(stream.next()).unwrap().is_none());
+    drop(stream);
+    assert_eq!(cancelled.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn push_errors_are_latched_before_first_poll_and_late_errors_are_ignored() {
+    use crate::router::streaming_body::streamErrorChannel;
+    struct Push(Option<tokio::sync::oneshot::Receiver<String>>);
+    impl BodySource for Push {
+        fn listenForStreamError(&mut self) -> Option<tokio::sync::oneshot::Receiver<String>> {
+            self.0.take()
+        }
+        fn next(&mut self) -> ChunkFuture<'_> {
+            Box::pin(std::future::pending())
+        }
+        fn cancel(&mut self) {}
+    }
+    let (notify, rx) = streamErrorChannel();
+    let body = StreamingBody::new(Push(Some(rx)));
+    notify("first".into());
+    let mut it = openStreamingBody(&body).unwrap();
+    assert_eq!(block_on(it.next()).unwrap_err(), "first");
+    notify("late".into());
+    assert!(block_on(it.next()).unwrap().is_none());
+}
+
+#[test]
+fn streaming_body_source_mime_first_read_and_idempotent_cancel() {
+    use nest_common::{
+        Instance,
+        contracts::streaming_body::{
+            cancelStreamingBody, getSource, inferContentType, isWebResponse, toReadable,
+        },
+    };
+    let reads = Arc::new(AtomicUsize::new(0));
+    let cancels = Arc::new(AtomicUsize::new(0));
+    let body = StreamingBody::new(Source {
+        reads: reads.clone(),
+        cancels: cancels.clone(),
+        fail_first: false,
+    });
+    let direct: Instance = Arc::new(body.clone());
+    let response: Instance = Arc::new(WebResponse {
+        status: 200,
+        headers: Default::default(),
+        body: Some(body),
+        fetched: false,
+    });
+    assert!(isWebResponse(&response));
+    assert!(!isWebResponse(&direct));
+    block_on(cancelStreamingBody(getSource(&response).unwrap()));
+    block_on(cancelStreamingBody(getSource(&direct).unwrap()));
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    assert_eq!(cancels.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        inferContentType(&HttpValue::from("s")),
+        "text/plain; charset=utf-8"
+    );
+    assert_eq!(
+        inferContentType(&HttpValue::Bytes(vec![1])),
+        "application/octet-stream"
+    );
+    assert_eq!(inferContentType(&HttpValue::Null), "application/x-ndjson");
+    let source = StreamingBody::fromValues(vec![HttpValue::from("second")]);
+    let mut reader = toReadable(openStreamingBody(&source).unwrap(), b"first".to_vec());
+    assert_eq!(block_on(reader.next()).unwrap(), Some(b"first".to_vec()));
+    assert_eq!(block_on(reader.next()).unwrap(), Some(b"second".to_vec()));
+    assert_eq!(block_on(reader.next()).unwrap(), None);
 }

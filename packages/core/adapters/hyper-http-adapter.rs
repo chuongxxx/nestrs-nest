@@ -10,11 +10,21 @@ pub type DeferredState = (Readable, Option<ContextId>, Option<super::RequestLife
 /// streaming, including errors/disconnect. Dropping it cancels the original source.
 pub struct DeferredHttpBody {
     state: Mutex<Option<DeferredState>>,
+    end: Option<crate::router::streaming_body::StreamEnd>,
 }
 impl DeferredHttpBody {
     pub fn new(readable: Readable) -> Self {
         Self {
+            end: readable.length().is_none().then(|| readable.endHandle()),
             state: Mutex::new(Some((readable, None, None))),
+        }
+    }
+    pub(crate) fn endWith(&self, message: &str) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        let bytes = message.as_bytes().to_vec();
+        match state.as_mut() {
+            Some((body, _, _)) => body.endWith(bytes),
+            None => self.end.as_ref().ok_or("cannot change committed body length")?.send(bytes),
         }
     }
     pub(crate) fn retain(&self, context: &ContextId) {

@@ -22,6 +22,54 @@ pub struct ModuleRef {
     module: Weak<Module>,
 }
 impl ModuleRef {
+    pub(crate) fn middlewareWrapper(&self, provider: &NativeProvider) -> Result<Arc<InstanceWrapper>, String> {
+        let (_, module, _graph) = self.upgrade()?;
+        // The middleware snapshot owns this wrapper. Never mutate the provider
+        // graph under a read guard or replace an in-flight request's wrapper.
+        let wrapper = module.createTemporaryWrapper(&provider.registration);
+        if let Some(ctor) = provider.constructor.clone() {
+            wrapper.set_native_constructor(ctor);
+        }
+        Ok(wrapper)
+    }
+    pub(crate) async fn resolveMiddleware(&self, wrapper: &Arc<InstanceWrapper>, context: &ContextId) -> Result<Instance, String> {
+        let (container, module, _graph) = self.upgrade()?;
+        Injector::new(container).loadPerContext(wrapper, &module, context).await
+    }
+    pub(crate) fn middlewareProvider(&self, token: &InjectionToken) -> Option<Arc<InstanceWrapper>> {
+        self.module.upgrade()?.getProviderByKey(token)
+    }
+    pub(crate) fn middlewareContainer(&self) -> Option<Arc<NestContainer>> {
+        self.container.upgrade()
+    }
+    pub(crate) fn sameModule(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.module, &other.module)
+    }
+    pub(crate) fn middlewareMetadata(&self, token: &InjectionToken)
+        -> (Vec<String>, Vec<nest_common::NativeMetadataEntry>)
+    {
+        let Some(container) = self.container.upgrade() else { return Default::default() };
+        let Some(module) = self.module.upgrade() else { return Default::default() };
+        let Some(metadata) = container.metadata(&module.token()) else { return Default::default() };
+        let Some(provider) = metadata.providers.iter().rev()
+            .find(|provider| &provider.registration.token == token) else { return Default::default() };
+        Self::middlewareProviderMetadata(provider)
+    }
+    pub(crate) fn middlewareProviderMetadata(provider: &NativeProvider)
+        -> (Vec<String>, Vec<nest_common::NativeMetadataEntry>)
+    {
+        let mut names = Vec::new();
+        for binding in &provider.enhancer_references {
+            if binding.subtype == crate::constants::EnhancerSubtype::Filter
+                && binding.token.is_some() && binding.parameter.is_none()
+                && matches!(binding.method.as_deref(), None | Some("use" | "r#use"))
+                && !names.contains(&binding.name)
+            {
+                names.push(binding.name.clone());
+            }
+        }
+        (names, crate::middleware::utils::copyMetadata(&provider.metadata))
+    }
     pub fn new(container: &Arc<NestContainer>, module: &Arc<Module>) -> Self {
         Self {
             container: Arc::downgrade(container),
@@ -46,7 +94,7 @@ impl ModuleRef {
         options: ModuleRefGetOrResolveOpts,
     ) -> Result<InstanceResult, String> {
         let (container, module, _graph) = self.upgrade()?;
-        AbstractInstanceResolver::new(container).find(
+        AbstractInstanceResolver::new(container).get(
             token,
             options.strict.then(|| module.id()),
             options.each,
@@ -114,6 +162,7 @@ impl ModuleRef {
         let (container, module, _graph) = self.upgrade()?;
         let wrapper = module
             .getProviderByKey(token)
+            .or_else(|| module.getWrapper(token, HostCollection::Injectables))
             .ok_or("application enhancer missing")?;
         Injector::new(container).read_initialized_instance(&module, &wrapper, context, None)
     }

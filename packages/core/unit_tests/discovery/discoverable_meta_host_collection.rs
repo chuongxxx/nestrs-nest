@@ -89,3 +89,18 @@ fn runtime_discovery_metadata_isolated_between_applications() {
         Some(MetadataValue::String("two".into()))
     );
 }
+
+#[test]
+fn metadata_index_replaces_by_wrapper_id_and_removes_all_keys() {
+    let m = Module::new::<App>("App");
+    let t = m.addProvider(ProviderRegistration::class::<Worker>("Worker", Scope::DEFAULT, None));
+    let worker = m.getProviderByKey(&t).unwrap();
+    let mut index = Default::default();
+    Collection::insertByMetaKey("first", worker.clone(), &mut index);
+    Collection::insertByMetaKey("second", worker.clone(), &mut index);
+    Collection::insertByMetaKey("first", worker.clone(), &mut index);
+    assert_eq!(index["first"].len(), 1);
+    assert_eq!(index.len(), 2);
+    Collection::removeInstanceWrappers(&mut index, &[worker]);
+    assert!(index.is_empty());
+}

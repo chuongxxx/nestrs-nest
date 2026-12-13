@@ -168,10 +168,7 @@ async fn handleMessage(
     options: &KafkaOptions,
     message: &OwnedMessage,
 ) -> bool {
-    if message
-        .payload()
-        .is_some_and(|body| body.len() > options.maxPayloadBytes)
-    {
+    if crate::KafkaParser::getMessageSize(message) > options.maxPayloadBytes {
         return true;
     }
     let replyTo = headerValue(message, REPLY_TOPIC).filter(|topic| validateTopic(topic).is_ok());

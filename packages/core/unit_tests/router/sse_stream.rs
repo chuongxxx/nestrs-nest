@@ -26,3 +26,16 @@ fn multiline_and_comment_id_generation() {
     assert!(event.id.is_none());
     assert!(stream.writeMessage(&event).unwrap().contains("id: 2\n"));
 }
+
+#[test]
+fn event_bytes_match_upstream_including_comments_and_explicit_ids() {
+    use crate::{injector::instance_wrapper::Instance, router::sse_stream::ResultEventSource};
+    let cases: Vec<(serde_json::Value, String)> =
+        serde_json::from_str(include_str!("events-v12.6.3.json")).unwrap();
+    let mut stream = SseStream::new();
+    for (value, expected) in cases {
+        let value: Instance = std::sync::Arc::new(value);
+        let event = ResultEventSource::toMessage(&value).unwrap();
+        assert_eq!(stream.writeMessage(&event).unwrap(), expected);
+    }
+}

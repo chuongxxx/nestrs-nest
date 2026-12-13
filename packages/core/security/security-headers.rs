@@ -44,7 +44,7 @@ const OPTION_KEYS: &[(&str, &[&str], bool)] = &[
     ("referrerPolicy", &["policy"], true),
     (
         "strictTransportSecurity",
-        &["maxAge", "includeSubDomains", "preload"],
+        &["includeSubDomains", "maxAge", "preload"],
         true,
     ),
     ("xContentTypeOptions", &[], true),
@@ -59,31 +59,56 @@ const OPTION_KEYS: &[(&str, &[&str], bool)] = &[
     ("xPoweredBy", &[], true),
     ("xXssProtection", &[], true),
 ];
+fn received(value: &HttpValue) -> String {
+    nest_common::contracts::streaming_body::json(value).unwrap_or_else(|_| "null".into())
+}
+fn choices(keys: &[&str]) -> String {
+    keys.iter()
+        .map(|key| format!("{key:?}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 fn readOption(options: &Options, name: &str, keys: &[&str], enabled: bool) -> R<Option<Options>> {
     match options.get(name) {
         None => Ok(enabled.then(Options::new)),
         Some(HttpValue::Bool(b)) => Ok(b.then(Options::new)),
         Some(HttpValue::Object(m)) if !keys.is_empty() => {
             if let Some(k) = m.keys().find(|k| !keys.contains(&k.as_str())) {
-                return fail(format!("unknown option {name}.{k}"));
+                return fail(format!(
+                    "unknown option \"{name}.{k}\" (expected {}).",
+                    choices(keys)
+                ));
             }
             Ok(Some(m.clone()))
         }
-        _ => fail(format!("invalid option {name}")),
+        Some(value) => {
+            let suffix = if keys.is_empty() { "" } else { " or an object" };
+            fail(format!(
+                "{name} must be a boolean{suffix}, received {}.",
+                received(value)
+            ))
+        }
     }
 }
-fn readBoolean(m: &Options, key: &str, fallback: bool) -> R<bool> {
+fn readBoolean(m: &Options, option: &str, key: &str, fallback: bool) -> R<bool> {
     match m.get(key) {
         None => Ok(fallback),
         Some(HttpValue::Bool(b)) => Ok(*b),
-        _ => fail(format!("{key} must be boolean")),
+        Some(value) => fail(format!(
+            "{option}.{key} must be a boolean, received {}.",
+            received(value)
+        )),
     }
 }
-fn pick(value: Option<&HttpValue>, allowed: &[&str], fallback: &str) -> R<String> {
+fn pick(option: &str, value: Option<&HttpValue>, allowed: &[&str], fallback: &str) -> R<String> {
     match value {
         None => Ok(fallback.into()),
         Some(HttpValue::String(s)) if allowed.contains(&s.as_str()) => Ok(s.clone()),
-        _ => fail(format!("expected one of {allowed:?}")),
+        Some(value) => fail(format!(
+            "{option} must be one of {}, received {}.",
+            choices(allowed),
+            received(value)
+        )),
     }
 }
 fn normalizeDirectiveName(raw: &str) -> R<String> {
@@ -95,38 +120,53 @@ fn normalizeDirectiveName(raw: &str) -> R<String> {
         } else if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' {
             s.push(c)
         } else {
-            return fail(format!("invalid directive {raw}"));
+            return fail(format!(
+                r#""{raw}" is not a valid Content-Security-Policy directive name (expected camelCase, e.g. "scriptSrc", or lower-case kebab-case, e.g. "script-src")."#
+            ));
         }
     }
     if !s.starts_with(|c: char| c.is_ascii_lowercase()) || s.ends_with('-') || s.contains("--") {
-        return fail(format!("invalid directive {raw}"));
+        return fail(format!(
+            r#""{raw}" is not a valid Content-Security-Policy directive name (expected camelCase, e.g. "scriptSrc", or lower-case kebab-case, e.g. "script-src")."#
+        ));
     }
     Ok(s)
 }
 fn normalizeDirectiveValue(name: &str, value: &HttpValue) -> R<Option<Vec<String>>> {
     let values = match value {
         HttpValue::Null | HttpValue::Bool(false) => return Ok(None),
-        HttpValue::Bool(true) => vec![],
-        HttpValue::String(s) => vec![s.clone()],
-        HttpValue::Array(v) => v
-            .iter()
-            .map(|x| {
-                if let HttpValue::String(s) = x {
-                    Ok(s.clone())
-                } else {
-                    fail(format!("invalid directive value {name}"))
-                }
-            })
-            .collect::<R<Vec<_>>>()?,
-        _ => return fail(format!("invalid directive value {name}")),
+        HttpValue::Bool(true) => return Ok(Some(vec![])),
+        HttpValue::String(_) => std::slice::from_ref(value),
+        HttpValue::Array(v) => v.as_slice(),
+        _ => {
+            return fail(format!(
+                r#"Content-Security-Policy directive "{name}" must be a string, a list of strings, a boolean or null."#
+            ));
+        }
     };
-    let mut result = vec![];
-    for s in values {
-        if s.trim().is_empty()
-            || s.bytes()
-                .any(|b| !(32..=126).contains(&b) || b == b';' || b == b',')
+    let mut result = Vec::with_capacity(values.len());
+    for item in values {
+        let s = match item {
+            HttpValue::String(s)
+                if !s
+                    .trim_matches(nest_common::utils::shared::isJsWhitespace)
+                    .is_empty() =>
+            {
+                s
+            }
+            _ => {
+                return fail(format!(
+                    r#"Content-Security-Policy directive "{name}" contains an empty or non-string value."#
+                ));
+            }
+        };
+        if s.bytes()
+            .any(|b| !(32..=126).contains(&b) || b == b';' || b == b',')
         {
-            return fail(format!("invalid CSP source for {name}"));
+            return fail(format!(
+                r#"Content-Security-Policy directive "{name}" contains an invalid value {}: ";", "," and control or non-ASCII characters are not allowed."#,
+                received(item)
+            ));
         }
         for token in s.split_ascii_whitespace() {
             let t = token.to_ascii_lowercase();
@@ -143,11 +183,19 @@ fn normalizeDirectiveValue(name: &str, value: &HttpValue) -> R<Option<Vec<String
                 "unsafe-allow-redirects",
             ]
             .contains(&t.as_str())
-                || ["nonce-", "sha256-", "sha384-", "sha512-"]
-                    .iter()
-                    .any(|p| t.starts_with(p))
+                || ["nonce-", "sha256-", "sha384-", "sha512-"].iter().any(|p| {
+                    t.strip_prefix(*p).is_some_and(|suffix| {
+                        !suffix.is_empty()
+                            && suffix
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"+/_=-".contains(&b))
+                    })
+                })
             {
-                return fail(format!("unquoted CSP source {token}"));
+                return fail(format!(
+                    r#"Content-Security-Policy directive "{name}" contains {}: keywords, nonces and hashes must be single-quoted (e.g. "'self'")."#,
+                    received(item)
+                ));
             }
         }
         result.push(s.trim().into());
@@ -155,8 +203,32 @@ fn normalizeDirectiveValue(name: &str, value: &HttpValue) -> R<Option<Vec<String
     Ok(Some(result))
 }
 pub fn serializeContentSecurityPolicy(options: &Options) -> R<String> {
+    let defaults = match options.get("useDefaults") {
+        Some(HttpValue::Bool(value)) => *value,
+        None => true,
+        _ => return fail("contentSecurityPolicy.useDefaults must be a boolean."),
+    };
+    let directives = match options.get("directives") {
+        Some(HttpValue::Object(m)) => Some(m),
+        Some(_) => return fail("contentSecurityPolicy.directives must be an object."),
+        None => None,
+    };
+    serializeOrderedContentSecurityPolicy(
+        defaults,
+        directives
+            .into_iter()
+            .flatten()
+            .map(|(key, value)| (key.as_str(), value)),
+    )
+}
+
+/// Preserve JS insertion order when the caller has an ordered directive list.
+pub fn serializeOrderedContentSecurityPolicy<'a>(
+    use_defaults: bool,
+    directives: impl IntoIterator<Item = (&'a str, &'a HttpValue)>,
+) -> R<String> {
     let mut result: Vec<(String, Vec<String>)> = vec![];
-    if readBoolean(options, "useDefaults", true)? {
+    if use_defaults {
         result.extend(
             DEFAULT_CONTENT_SECURITY_POLICY_DIRECTIVES
                 .iter()
@@ -165,34 +237,34 @@ pub fn serializeContentSecurityPolicy(options: &Options) -> R<String> {
     }
     let mut removed = HashSet::new();
     let mut seen = HashSet::new();
-    if let Some(value) = options.get("directives") {
-        let HttpValue::Object(m) = value else {
-            return fail("directives must be object");
-        };
-        for (k, v) in m {
-            let name = normalizeDirectiveName(k)?;
-            if !seen.insert(name.clone()) {
-                return fail(format!("duplicate CSP directive {name}"));
+    for (k, v) in directives {
+        let name = normalizeDirectiveName(k)?;
+        if !seen.insert(name.clone()) {
+            return fail(format!(
+                "Content-Security-Policy directive {name:?} is set twice."
+            ));
+        }
+        match normalizeDirectiveValue(&name, v)? {
+            None => {
+                removed.insert(name.clone());
+                result.retain(|(n, _)| n != &name);
             }
-            match normalizeDirectiveValue(&name, v)? {
-                None => {
-                    removed.insert(name.clone());
-                    result.retain(|(n, _)| n != &name);
-                }
-                Some(values) => {
-                    if let Some((_, old)) = result.iter_mut().find(|(n, _)| n == &name) {
-                        *old = values;
-                    } else {
-                        result.push((name, values));
-                    }
+            Some(values) => {
+                if let Some((_, old)) = result.iter_mut().find(|(n, _)| n == &name) {
+                    *old = values;
+                } else {
+                    result.push((name, values));
                 }
             }
         }
     }
-    if result.is_empty()
-        || (!result.iter().any(|(k, _)| k == "default-src") && !removed.contains("default-src"))
-    {
-        return fail("CSP requires default-src or explicit removal, and at least one directive");
+    if !result.iter().any(|(k, _)| k == "default-src") && !removed.contains("default-src") {
+        return fail(
+            r#"Content-Security-Policy needs a "default-src" directive. Set "defaultSrc: null" to omit it deliberately."#,
+        );
+    }
+    if result.is_empty() {
+        return fail("Content-Security-Policy has no directives.");
     }
     Ok(result
         .into_iter()
@@ -210,18 +282,16 @@ fn resolveReferrerPolicy(value: Option<&HttpValue>) -> R<String> {
     let Some(value) = value else {
         return Ok("no-referrer".into());
     };
-    let items = if let HttpValue::Array(v) = value {
-        v.clone()
-    } else {
-        vec![value.clone()]
+    let items = match value {
+        HttpValue::Array(v) if !v.is_empty() => v.as_slice(),
+        HttpValue::String(_) => std::slice::from_ref(value),
+        _ => return fail("referrerPolicy.policy must be a token or a non-empty list."),
     };
-    if items.is_empty() {
-        return fail("empty referrer policy");
-    }
     let mut result = vec![];
     for v in items {
         let s = pick(
-            Some(&v),
+            "referrerPolicy.policy",
+            Some(v),
             &[
                 "",
                 "no-referrer",
@@ -236,7 +306,9 @@ fn resolveReferrerPolicy(value: Option<&HttpValue>) -> R<String> {
             "",
         )?;
         if result.contains(&s) {
-            return fail("duplicate referrer policy");
+            return fail(format!(
+                "referrerPolicy.policy contains {s:?} more than once."
+            ));
         }
         result.push(s);
     }
@@ -244,17 +316,24 @@ fn resolveReferrerPolicy(value: Option<&HttpValue>) -> R<String> {
 }
 fn resolveHsts(option: &Options) -> R<String> {
     let age = match option.get("maxAge") {
-        None => 31536000.,
-        Some(HttpValue::Number(n)) if n.is_finite() && *n >= 0. && *n <= 9007199254740991. => {
-            n.floor()
+        None | Some(HttpValue::Null) => "31536000".to_owned(),
+        Some(HttpValue::Number(n)) if n.is_finite() && *n >= 0. => {
+            received(&HttpValue::Number(n.floor()))
         }
-        _ => return fail("invalid HSTS maxAge"),
+        Some(HttpValue::Integer(n)) if *n >= 0 => n.to_string(),
+        Some(HttpValue::Unsigned(n)) => n.to_string(),
+        Some(value) => {
+            return fail(format!(
+                "strictTransportSecurity.maxAge must be a non-negative number of seconds, received {}.",
+                received(value)
+            ));
+        }
     };
-    let mut s = format!("max-age={age:.0}");
-    if readBoolean(option, "includeSubDomains", true)? {
+    let mut s = format!("max-age={age}");
+    if readBoolean(option, "strictTransportSecurity", "includeSubDomains", true)? {
         s.push_str("; includeSubDomains");
     }
-    if readBoolean(option, "preload", false)? {
+    if readBoolean(option, "strictTransportSecurity", "preload", false)? {
         s.push_str("; preload");
     }
     Ok(s)
@@ -275,9 +354,9 @@ pub fn resolveSecurityHeaders(options: &Options) -> R<ResolvedSecurityHeaders> {
             };
             return fail(match replacement {
                 Some(current) => {
-                    format!("unknown option {name} (helmet's legacy name, use {current})")
+                    format!("unknown option {name:?} (helmet's legacy name, use {current:?}).")
                 }
-                None => format!("unknown option {name}"),
+                None => format!("unknown option {name:?}."),
             });
         }
     }
@@ -288,7 +367,7 @@ pub fn resolveSecurityHeaders(options: &Options) -> R<ResolvedSecurityHeaders> {
         };
         let (header, value) = match *name {
             "contentSecurityPolicy" => (
-                if readBoolean(&m, "reportOnly", false)? {
+                if readBoolean(&m, "contentSecurityPolicy", "reportOnly", false)? {
                     "Content-Security-Policy-Report-Only"
                 } else {
                     "Content-Security-Policy"
@@ -298,6 +377,7 @@ pub fn resolveSecurityHeaders(options: &Options) -> R<ResolvedSecurityHeaders> {
             "crossOriginEmbedderPolicy" => (
                 "Cross-Origin-Embedder-Policy",
                 pick(
+                    "crossOriginEmbedderPolicy.policy",
                     m.get("policy"),
                     &["require-corp", "credentialless", "unsafe-none"],
                     "require-corp",
@@ -306,6 +386,7 @@ pub fn resolveSecurityHeaders(options: &Options) -> R<ResolvedSecurityHeaders> {
             "crossOriginOpenerPolicy" => (
                 "Cross-Origin-Opener-Policy",
                 pick(
+                    "crossOriginOpenerPolicy.policy",
                     m.get("policy"),
                     &[
                         "same-origin",
@@ -319,6 +400,7 @@ pub fn resolveSecurityHeaders(options: &Options) -> R<ResolvedSecurityHeaders> {
             "crossOriginResourcePolicy" => (
                 "Cross-Origin-Resource-Policy",
                 pick(
+                    "crossOriginResourcePolicy.policy",
                     m.get("policy"),
                     &["same-origin", "same-site", "cross-origin"],
                     "same-origin",
@@ -330,7 +412,7 @@ pub fn resolveSecurityHeaders(options: &Options) -> R<ResolvedSecurityHeaders> {
             "xContentTypeOptions" => ("X-Content-Type-Options", "nosniff".into()),
             "xDnsPrefetchControl" => (
                 "X-DNS-Prefetch-Control",
-                if readBoolean(&m, "allow", false)? {
+                if readBoolean(&m, "xDnsPrefetchControl", "allow", false)? {
                     "on"
                 } else {
                     "off"
@@ -345,13 +427,19 @@ pub fn resolveSecurityHeaders(options: &Options) -> R<ResolvedSecurityHeaders> {
                 });
                 (
                     "X-Frame-Options",
-                    pick(value.as_ref(), &["deny", "sameorigin"], "sameorigin")?
-                        .to_ascii_uppercase(),
+                    pick(
+                        "xFrameOptions.action",
+                        value.as_ref(),
+                        &["deny", "sameorigin"],
+                        "sameorigin",
+                    )?
+                    .to_ascii_uppercase(),
                 )
             }
             "xPermittedCrossDomainPolicies" => (
                 "X-Permitted-Cross-Domain-Policies",
                 pick(
+                    "xPermittedCrossDomainPolicies.permittedPolicies",
                     m.get("permittedPolicies"),
                     &["none", "master-only", "by-content-type", "all"],
                     "none",

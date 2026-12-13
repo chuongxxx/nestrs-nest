@@ -81,6 +81,10 @@ use std::sync::Arc;
 pub fn decodeJson<T: DeserializeOwned + Send + Sync + 'static>(
     value: Instance,
 ) -> Result<Instance, String> {
+    // A typed validation pipe may already have transformed this parameter.
+    if value.is::<T>() {
+        return Ok(value);
+    }
     let json = if let Some(json) = value.downcast_ref::<Value>() {
         json.clone()
     } else if let Some(value) = value.downcast_ref::<HttpValue>() {

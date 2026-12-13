@@ -50,12 +50,12 @@ pub use exceptions::*;
 pub use file_stream::*;
 pub use interfaces::modules::{ClassProvider, ExistingProvider, FactoryProvider, ValueProvider};
 pub use interfaces::{
-    Abstract, ArgumentMetadata, ArgumentsHost, BeforeApplicationShutdown, CallHandler, CanActivate,
+    Abstract, ArgumentMetadata, ArgumentsHost, BeforeApplicationShutdown, CallHandler, CallHandlerExt, CanActivate,
     ContentSecurityPolicyDirectiveValue, ContentSecurityPolicyOptions, ContextType,
-    CookieSerializeOptions, CookiesOptions, CorsOptions, CorsOptionsDelegate,
+    CookieSerializeOptions, CookiesOptions, CorsOptions, CorsOptionsDelegate, CorsSetting,
     CsrfProtectionOptions, DynamicModule, ExceptionFilter, ExceptionFilterClass, ExecutionContext,
     ForwardReference, GetOrResolveOptions, GlobalPrefixOptions, HttpArgumentsHost,
-    HttpExceptionBody, HttpExceptionBodyMessage, HttpRedirectResponse, HttpServer, HttpsOptions,
+    HttpExceptionBody, HttpExceptionBodyMessage, HttpRedirectResponse, HttpResponseWriter, HttpServer, HttpsOptions,
     INestApplication, INestApplicationContext, INestMicroservice, ITransportServer, InjectionToken,
     IntrospectionResult, MessageEvent, MiddlewareConsumer, ModuleMetadata, NativeController,
     NativeInjectable, NativeModule, NestApplicationOptions, NestHybridApplicationOptions,
@@ -64,7 +64,7 @@ pub use interfaces::{
     PipeTransformClass, PreRequestHook, Provider, RawBodyRequest, ReferrerPolicyToken,
     RouteConflictPolicy, RouteConflictPolicyLevel, RouteResolutionStrategy, RpcArgumentsHost,
     RpcExceptionFilter, Scope, ScopeOptions, SecurityHeadersOptions, SelectOptions,
-    ShutdownHooksOptions, Type, VERSION_NEUTRAL, VersioningOptions, WebSocketAdapter,
+    ShutdownHooksOptions, Type, VERSION_NEUTRAL, VersioningOptions, WebSocketAdapter, WebSocketLifecycle,
     WsArgumentsHost, WsExceptionFilter, WsMessageHandler,
 };
 pub use module_utils::*;

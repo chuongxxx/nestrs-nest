@@ -41,6 +41,7 @@ pub(crate) struct HookSnapshot {
     pub request: Option<RequestHook>,
     pub route: Option<RouteTriggeredHook>,
     pub response: Option<ResponsePreparedHook>,
+    pub finish: Option<ResponsePreparedHook>,
     pub bodyFinished: Option<ResponseBodyFinishedHook>,
     pub connectionClosed: Option<ConnectionClosedHook>,
 }
@@ -64,6 +65,10 @@ impl HttpHooks {
     }
     pub fn set_connection_closed(&self, hook: Option<ConnectionClosedHook>) {
         let previous = std::mem::replace(&mut self.0.write().unwrap().connectionClosed, hook);
+        drop(previous);
+    }
+    pub fn set_finish(&self, hook: Option<ResponsePreparedHook>) {
+        let previous = std::mem::replace(&mut self.0.write().unwrap().finish, hook);
         drop(previous);
     }
     pub fn set_response(&self, hook: Option<ResponsePreparedHook>) {

@@ -1,6 +1,6 @@
 use super::{ClientProxy, ResponseStream, client_proxy::ClientFuture};
 use crate::{
-    PacketMetadata, ReadPacket, RmqOptions, RpcException, WritePacket,
+    PacketMetadata, ReadPacket, RmqOptions, RpcException,
     interfaces::rmq_options::{headers, openChannel, rmqError},
 };
 use amqprs::{
@@ -215,7 +215,7 @@ async fn nextResponse(mut pending: Pending) -> Option<(Result<Value, RpcExceptio
         if properties.correlation_id() != Some(&pending.id) || body.len() > pending.limit {
             continue;
         }
-        let Ok(packet) = serde_json::from_slice::<WritePacket>(&body) else {
+        let Ok(packet) = crate::IncomingResponseDeserializer::fromBytes(&body) else {
             continue;
         };
         if packet.id != pending.id {

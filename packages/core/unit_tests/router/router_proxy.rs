@@ -88,3 +88,68 @@ fn exception_layer_proxy_passes_the_original_error_and_filters_the_replacement()
         assert_eq!(response.lock().unwrap().status, Some(422));
     }
 }
+
+#[test]
+fn request_and_exception_proxy_forward_the_supplied_next() {
+    let request = Arc::new(HttpRequest::new("GET", "/"));
+    let response = RouterExecutionContext::emptyResponse();
+    let count = Arc::new(AtomicUsize::new(0));
+    let visits = count.clone();
+    let next: crate::router::route_params_factory::NextCallback = Arc::new(move || {
+        visits.fetch_add(1, Ordering::SeqCst);
+    });
+    let handler = Arc::new(ExceptionsHandler::new(Arc::new(MemoryHttpAdapter)));
+    let normal = RouterProxy.createProxyWithNext(
+        Arc::new(|_, _, next| {
+            Box::pin(async move {
+                next();
+                Ok(())
+            })
+        }),
+        handler.clone(),
+    );
+    let exception = RouterProxy.createExceptionLayerProxyWithNext(
+        Arc::new(|_, _, _, next| {
+            Box::pin(async move {
+                next();
+                Ok(())
+            })
+        }),
+        handler,
+    );
+    block_on(normal(request.clone(), response.clone(), next.clone())).unwrap();
+    block_on(exception(
+        HttpError::new(400, "bad"),
+        request,
+        response,
+        next,
+    ))
+    .unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn scoped_warning_is_emitted_at_registration_once_per_config() {
+    use crate::injector::instance_wrapper::{
+        InjectionToken, InstanceWrapper, InstanceWrapperMetadata,
+    };
+    use crate::router::router_exception_filters::RouterExceptionFilters;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let sink: crate::errors::exception_handler::LogSink = Arc::new(move |msg| {
+        assert!(msg.contains("APP_FILTER"));
+        seen.fetch_add(1, Ordering::SeqCst);
+    });
+    for _ in 0..2 {
+        let config = crate::ApplicationConfig::default();
+        let filters = RouterExceptionFilters::new(&config, Some(&sink));
+        filters.warnAboutScopedGlobalFilters();
+        config.addGlobalRequestFilter(InstanceWrapper::new(InstanceWrapperMetadata::new(
+            InjectionToken::named("F"),
+            "F",
+        )));
+        filters.warnAboutScopedGlobalFilters();
+        assert!(filters.getGlobalMetadata(None).is_empty());
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}

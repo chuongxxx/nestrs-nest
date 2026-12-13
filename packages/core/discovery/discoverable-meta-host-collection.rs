@@ -9,6 +9,9 @@ use std::{
 };
 static META_HOST_LINKS: LazyLock<RwLock<HashMap<TypeId, HashSet<String>>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
+/// A query-local snapshot owns only the wrappers visible in that query.
+/// Rebuilding from the current generation avoids a registry retaining dead modules.
+pub type MetadataIndex = HashMap<String, indexmap::IndexMap<String, Arc<InstanceWrapper>>>;
 pub struct DiscoverableMetaHostCollection;
 impl DiscoverableMetaHostCollection {
     pub fn addClassMetaHostLink(target: TypeId, key: &str) {
@@ -44,6 +47,31 @@ impl DiscoverableMetaHostCollection {
             wrapper.class_ref()
         }
     }
+    pub fn insertByMetaKey(key: &str, wrapper: Arc<InstanceWrapper>, index: &mut MetadataIndex) {
+        let entries = index.entry(key.to_owned()).or_default();
+        entries.shift_remove(wrapper.id());
+        entries.insert(wrapper.id().to_owned(), wrapper);
+    }
+    pub fn removeInstanceWrappers(index: &mut MetadataIndex, wrappers: &[Arc<InstanceWrapper>]) {
+        let ids: HashSet<_> = wrappers.iter().map(|w| w.id()).collect();
+        index.retain(|_, entries| {
+            entries.retain(|id, _| !ids.contains(id.as_str()));
+            !entries.is_empty()
+        });
+    }
+    fn inspectInstanceWrapper(wrapper: &Arc<InstanceWrapper>, index: &mut MetadataIndex) {
+        for key in Self::getMetaKeysByInstanceWrapper(wrapper) {
+            Self::insertByMetaKey(&key, wrapper.clone(), index);
+        }
+    }
+    pub fn inspectProvider(wrapper: &Arc<InstanceWrapper>, index: &mut MetadataIndex) {
+        if !wrapper.isAlias() {
+            Self::inspectInstanceWrapper(wrapper, index);
+        }
+    }
+    pub fn inspectController(wrapper: &Arc<InstanceWrapper>, index: &mut MetadataIndex) {
+        Self::inspectInstanceWrapper(wrapper, index);
+    }
     /// Compute live results from the container rather than keeping stale wrapper indexes.
     pub fn getProvidersByMetaKey(
         container: &ModulesContainer,
@@ -65,22 +93,18 @@ impl DiscoverableMetaHostCollection {
         let Ok(_graph) = container.tryGraphRead() else {
             return Vec::new();
         };
-        container
-            .values()
-            .into_iter()
-            .flat_map(|module| {
-                if controllers {
-                    module.controllers()
-                } else {
-                    module.providers()
+        let mut index = MetadataIndex::default();
+        for module in container.values() {
+            if controllers {
+                for (_, wrapper) in module.controllers() {
+                    Self::inspectController(&wrapper, &mut index);
                 }
-            })
-            .map(|(_, wrapper)| wrapper)
-            .filter(|wrapper| {
-                !wrapper.isAlias()
-                    && !wrapper.isDetached()
-                    && Self::getMetaKeysByInstanceWrapper(wrapper).contains(key)
-            })
-            .collect()
+            } else {
+                for (_, wrapper) in module.providers() {
+                    Self::inspectProvider(&wrapper, &mut index);
+                }
+            }
+        }
+        index.remove(key).unwrap_or_default().into_values().collect()
     }
 }

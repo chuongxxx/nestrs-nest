@@ -86,10 +86,13 @@ fn deep_hash_explicit_fingerprint_matches_equal_and_distinguishes_changed_values
     );
 }
 #[test]
-fn deep_hash_without_fingerprint_falls_back_to_identity() {
+fn deep_hash_opaque_data_falls_back_to_identity() {
     let factory = DeepHashedModuleOpaqueKeyFactory::new();
-    let first = ModuleMetadata::new::<Parent>("SameName");
-    let same_type = ModuleMetadata::new::<Parent>("SameName");
+    let mut first = ModuleMetadata::new::<Parent>("SameName");
+    let mut same_type = ModuleMetadata::new::<Parent>("SameName");
+    for m in [&mut first, &mut same_type] {
+        m.providers.push(crate::interfaces::NativeProvider::value("unknown".into(), "unknown", Arc::new(Parent)));
+    }
     let other = ModuleMetadata::new::<Child>("SameName");
     let token = factory.createForDynamic(&first);
     assert_eq!(token, factory.createForDynamic(&first.clone()));
@@ -135,7 +138,7 @@ fn reference_tokens_have_random_prefix_and_shallow_fingerprint_suffix() {
     let mut third = ModuleMetadata::new::<Parent>("SameName");
     third.dynamicFingerprint = Some("limit=8".into());
     let random_token = random.createForStatic(&first);
-    assert_eq!(random_token.len(), 32);
+    assert_eq!(random_token.len(), 21);
     assert!(random_token.bytes().all(|b| b.is_ascii_hexdigit()));
     let a = shallow.createForDynamic(&first);
     let b = shallow.createForDynamic(&second);
@@ -170,7 +173,7 @@ fn deep_hash_domains_and_canonical_fingerprint_preserve_exact_bytes() {
         factory
             .getStringifiedOpaqueToken(&first)
             .unwrap()
-            .ends_with(":0:")
+            .ends_with(r#""fingerprint":""}}"#)
     );
     let mut tokens = std::collections::HashSet::new();
     // Canonical fingerprints are explicit; typed opaque payloads, closures and
@@ -188,7 +191,7 @@ fn deep_hash_domains_and_canonical_fingerprint_preserve_exact_bytes() {
     ] {
         first.dynamicFingerprint = Some(fp.into());
         let encoded = factory.getStringifiedOpaqueToken(&first).unwrap();
-        assert!(encoded.ends_with(fp));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&encoded).unwrap()["dynamic"]["fingerprint"],fp);
         assert_eq!(factory.createForDynamic(&first).len(), 64);
         assert!(tokens.insert(factory.createForDynamic(&first)));
     }
@@ -217,4 +220,58 @@ fn sha256_matches_known_vectors_and_padding_boundaries() {
         sha256(&vec![b'a'; 1_000_000]),
         "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
     );
+}
+
+#[test]
+fn deep_hash_tracks_typed_options_without_manual_fingerprint() {
+    let factory = DeepHashedModuleOpaqueKeyFactory::new();
+    let make = |v: u32| {
+        let mut m = ModuleMetadata::new::<Parent>("Parent");
+        m.providers.push(crate::interfaces::NativeProvider::value("limit".into(), "limit", Arc::new(v)));
+        m
+    };
+    let a = make(7);
+    let b = make(7);
+    assert_eq!(factory.createForDynamic(&a), factory.createForDynamic(&b));
+    assert_ne!(factory.createForDynamic(&a), factory.createForDynamic(&make(8)));
+    let mut c = make(7);
+    c.global = true;
+    assert_ne!(factory.createForDynamic(&a), factory.createForDynamic(&c));
+}
+
+#[test]
+fn tagged_options_do_not_collapse_collections_or_bigints() {
+    use crate::injector::opaque_key_factory::deep_hashed_module_opaque_key_factory::OpaqueValue as V;
+    let replace = DeepHashedModuleOpaqueKeyFactory::replacer;
+    let options = replace(V::Object(vec![
+        ("map".into(), V::Map(vec![(V::Symbol("x".into()), V::BigInt(-1))])),
+        ("set".into(), V::Set(vec![V::UnsignedBigInt(u128::MAX)])),
+        ("pattern".into(), V::RegExp("/ab/i".into())),
+        ("factory".into(), V::Function("build".into())),
+    ]));
+    assert_eq!(options["map"]["Map"][0][0], "Symbol(x)");
+    assert_eq!(options["map"]["Map"][0][1]["BigInt"], "-1");
+    assert_eq!(options["set"]["Set"][0]["BigInt"], u128::MAX.to_string());
+    assert_eq!(options["pattern"]["RegExp"], "/ab/i");
+    assert_eq!(options["factory"], "build");
+}
+
+#[test]
+fn opaque_factories_keep_identity_name_and_hash_domains() {
+    let m = ModuleMetadata::new::<Parent>("Common");
+    let other = ModuleMetadata::new::<Child>("Common");
+    let deep = DeepHashedModuleOpaqueKeyFactory::new();
+    assert_eq!(deep.getModuleName(&m), "Common");
+    assert_eq!(deep.getModuleId(&m), deep.getModuleId(&m.clone()));
+    assert_ne!(deep.getModuleId(&m), deep.getModuleId(&other));
+    let random = ByReferenceModuleOpaqueKeyFactory::default();
+    let id = random.createForStatic(&m);
+    assert_eq!(id.len(), 21);
+    assert_eq!(id, random.createForStatic(&m));
+    let shallow = ByReferenceModuleOpaqueKeyFactory::new(KeyGenerationStrategy::Shallow);
+    let token = shallow.createForStatic(&m);
+    let (prefix, digest) = token.split_once(':').unwrap();
+    assert_eq!(prefix.len(), 21);
+    assert_eq!(digest.len(), 64);
+    assert_eq!(deep.createForStatic(&m).len(), 64);
 }

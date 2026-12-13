@@ -24,15 +24,26 @@ pub(crate) fn validateMethod(method: &str) -> Result<(), String> {
     Ok(())
 }
 pub struct RouterExplorer {
+    scanner: crate::metadata_scanner::MetadataScanner,
     config: Arc<ApplicationConfig>,
     pathFactory: RoutePathFactory,
 }
 impl RouterExplorer {
     pub fn new(config: Arc<ApplicationConfig>) -> Self {
         Self {
+            scanner: Default::default(),
             pathFactory: RoutePathFactory::new(config.clone()),
             config,
         }
+    }
+    pub fn explorePrototype(
+        &self,
+        prototype: &Arc<crate::metadata_scanner::Prototype>,
+        methods: &[RouteDefinition],
+        metadata: &RoutePathMetadata,
+    ) -> Result<Vec<ResolvedRoute>, String> {
+        let methods = PathsExplorer::new(&self.scanner).scanForPaths(prototype, methods);
+        self.explore(&methods, metadata)
     }
     pub fn explore(
         &self,
@@ -91,9 +102,12 @@ impl RouterExplorer {
     }
     pub fn registerRoutesForAdapter(
         &self,
-        routes: Vec<ResolvedRoute>,
+        mut routes: Vec<ResolvedRoute>,
         adapter: &dyn crate::adapters::AbstractHttpAdapter,
     ) -> Result<Vec<ResolvedRoute>, String> {
+        for route in &mut routes {
+            route.path = adapter.normalizePath(&route.path);
+        }
         self.prepareRoutes(
             routes,
             adapter.isRouteOrderSensitive(),
@@ -131,7 +145,7 @@ impl RouterExplorer {
         let Some(policy) = self.config.getRouteConflictPolicy() else {
             return Ok(routes);
         };
-        let versioning = self.config.getVersioning();
+        let versioning = self.config.getVersioningOptions();
         let mut conflicts =
             RouteConflictDetector::detect(&routes, versioning.as_ref(), caseSensitive);
         use super::interfaces::route_conflict_interface::RouteConflictKind;
@@ -172,7 +186,7 @@ impl RouterExplorer {
     }
     /// Compile host patterns once during route registration, using the existing
     /// path-to-regexp-style engine with a single segment and literal dots.
-    fn compileHost(
+    pub(crate) fn compileHost(
         host: Option<&str>,
     ) -> Result<Option<crate::router::route_conflict_detector::RoutePattern>, String> {
         let Some(host) = host.filter(|h| !h.is_empty()) else {
@@ -207,12 +221,24 @@ impl RouterExplorer {
     ) -> Result<Option<std::collections::BTreeMap<String, crate::adapters::HttpValue>>, String>
     {
         if let Some(matcher) = &route.hostMatcher {
-            return match hostname {
-                Some(hostname) => matcher.matches(hostname),
-                None => Ok(None),
-            };
+            return matcher.matches(hostname.unwrap_or_default());
         }
-        let Some(host) = route.host.as_deref().filter(|h| !h.is_empty()) else {
+        if let Some(list) = &route.hostList {
+            for (host, pattern) in list.iter() {
+                if let Some(values) = Self::matchPattern(Some(host), pattern.as_ref(), hostname)? {
+                    return Ok(Some(values));
+                }
+            }
+            return Ok(None);
+        }
+        Self::matchPattern(route.host.as_deref(), route.hostPattern.as_ref(), hostname)
+    }
+    pub(crate) fn matchPattern(
+        host: Option<&str>,
+        pattern: Option<&super::route_conflict_detector::RoutePattern>,
+        hostname: Option<&str>,
+    ) -> Result<Option<super::interfaces::resolved_route_interface::HostCaptures>, String> {
+        let Some(host) = host.filter(|h| !h.is_empty()) else {
             return Ok(Some(Default::default()));
         };
         let Some(hostname) = hostname else {
@@ -227,7 +253,7 @@ impl RouterExplorer {
             return Ok(None);
         }
         let compiled;
-        let pattern = match &route.hostPattern {
+        let pattern = match pattern {
             Some(pattern) => pattern,
             None => {
                 compiled = Self::compileHost(Some(host))?.ok_or("invalid host pattern")?;
@@ -239,7 +265,7 @@ impl RouterExplorer {
     pub fn applyVersionFilter(&self, route: &ResolvedRoute, req: &HttpRequest) -> bool {
         crate::middleware::utils::matchesRequestedVersion(
             req,
-            self.config.getVersioning().as_ref(),
+            self.config.getVersioningOptions().as_ref(),
             &route.version,
             false,
         )

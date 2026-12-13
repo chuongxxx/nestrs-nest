@@ -10,101 +10,64 @@ impl LegacyRouteConverter {
         logs: bool,
         warn: impl FnOnce(&str, &str),
     ) -> String {
-        let normal = format!("/{}/", route.trim_matches('/'));
-        // Convert only anonymous wildcard segments. Escapes, quoted names,
-        // existing named wildcards and optional groups must not be rewritten
-        // by a substring replacement intended for a different segment.
-        let mut segments = Vec::new();
-        let mut start = 0;
-        let mut quoted = false;
-        let mut escaped = false;
-        let mut depth = 0usize;
-        for (i, ch) in route.char_indices() {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if ch == '\\' {
-                escaped = true;
-                continue;
-            }
-            if ch == '"' {
-                quoted = !quoted;
-                continue;
-            }
-            if quoted {
-                continue;
-            }
-            match ch {
-                '{' => depth += 1,
-                '}' => depth = depth.saturating_sub(1),
-                '/' if depth == 0 => {
-                    segments.push((start, i));
-                    start = i + 1;
+        let leading = if route.starts_with('/') {
+            route.to_string()
+        } else {
+            format!("/{route}")
+        };
+        let normal = if route.ends_with('/') {
+            leading
+        } else {
+            format!("{leading}/")
+        };
+        let converted = if normal.ends_with("/(.*)/") {
+            route.replacen("(.*)", "{*path}", 1)
+        } else if normal.ends_with("/*/") {
+            route.replacen('*', "{*path}", 1)
+        } else if normal.ends_with("/+/") {
+            route.replacen("/+", "/*path", 1)
+        } else if normal.contains("/*/") {
+            let mut out = String::new();
+            let mut start = 0;
+            let mut offset = 0;
+            for (i, _) in route.match_indices("/*") {
+                if route.as_bytes().get(i + 2) == Some(&b'/') {
+                    offset += route[start..i].encode_utf16().count();
+                    out.push_str(&route[start..i]);
+                    out.push_str(&format!("/*path{offset}"));
+                    start = i + 2;
+                    offset += 2;
                 }
-                _ => {}
             }
-        }
-        segments.push((start, route.len()));
-        let terminal = segments.iter().rposition(|(a, b)| a != b);
-        let mut converted = String::new();
-        let mut cursor = 0;
-        let mut names = std::collections::HashSet::new();
-        for (index, (a, b)) in segments.into_iter().enumerate() {
-            let segment = &route[a..b];
-            let last = Some(index) == terminal;
-            if !(segment == "*" || last && matches!(segment, "(.*)" | "+")) {
-                continue;
-            }
-            let mut name = if last {
-                "path".to_owned()
-            } else {
-                format!(
-                    "path{}",
-                    route[..a.saturating_sub(1)].encode_utf16().count()
-                )
-            };
-            while names.contains(&name)
-                || route.contains(&format!("*{name}"))
-                || route.contains(&format!(":{name}"))
-            {
-                name.push('_');
-            }
-            names.insert(name.clone());
-            converted.push_str(&route[cursor..a]);
-            if last && segment != "+" {
-                converted.push_str(&format!("{{*{name}}}"));
-            } else {
-                converted.push_str(&format!("*{name}"));
-            }
-            cursor = b;
-        }
-        converted.push_str(&route[cursor..]);
-        if logs && converted != route && normal != "/*/" && normal != "/(.*)/" {
-            warn(route, &converted);
+            out.push_str(&route[start..]);
+            out
+        } else {
+            return route.to_owned();
+        };
+        if logs && normal != "/*/" && normal != "/(.*)/" {
+            warn(route, &converted)
         }
         converted
     }
     pub fn printError(route: &str) {
-        eprintln!("{}", Self::unsupportedPathMessage(route));
+        nest_common::Logger::new("LegacyRouteConverter").error(Self::unsupportedPathMessage(route));
     }
     pub fn printWarning(route: &str, converted: Option<&str>) {
-        eprintln!("{}", Self::warningMessage(route, converted));
+        nest_common::Logger::new("LegacyRouteConverter")
+            .warn(Self::warningMessage(route, converted));
     }
     pub(crate) fn unsupportedPathMessage(route: &str) -> String {
         format!(
-            "Unsupported route path: {route:?}. Use named parameters or wildcards. For example, you should use /users/{{*path}} to match /users and its subpaths."
+            r#"Unsupported route path: "{route}". In previous versions, the symbols ?, *, and + were used to denote optional or repeating path parameters. The latest version of "path-to-regexp" now requires the use of named parameters. For example, instead of using a route like /users/* to capture all routes starting with "/users", you should use /users/{{*path}}. The braces keep the wildcard optional, so it covers the same paths as /users/* did, while /users/*path is narrower and requires at least one extra segment. For more details, refer to the migration guide."#
         )
     }
     pub(crate) fn warningMessage(route: &str, converted: Option<&str>) -> String {
         let mut message = Self::unsupportedPathMessage(route);
         message.push_str(" Attempting to auto-convert");
-        if let Some(converted) = converted {
-            message.push_str(&format!(
-                " to {converted:?}. For this route, you should use {converted}"
-            ));
+        if let Some(converted) = converted.filter(|c| !c.is_empty()) {
+            message.push_str(&format!(r#" to "{converted}""#));
         }
-        message.push('.');
+        message.push_str("...");
         message
     }
 }

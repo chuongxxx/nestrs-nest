@@ -24,6 +24,14 @@ fn uri_prefix_excluded_per_version_and_cross_product() {
         }],
     });
     let factory = RoutePathFactory::new(config);
+    let mut defaults = RoutePathMetadata {
+        controllerVersion: Some(vec![Some("3".into())]),
+        ..Default::default()
+    };
+    assert_eq!(factory.getVersion(&defaults), defaults.controllerVersion);
+    defaults.methodVersion = Some(vec![None]);
+    assert_eq!(factory.getVersion(&defaults), defaults.methodVersion);
+    assert_eq!(factory.getVersionPrefix(&defaults), "v");
     let m = RoutePathMetadata {
         globalPrefix: "api".into(),
         methodPath: vec!["health".into(), "ready".into()],
@@ -145,7 +153,7 @@ fn configured_uri_prefix_and_disabled_prefix_are_applied_to_every_version() {
 }
 
 #[test]
-fn repeated_path_and_version_expansions_are_not_duplicate_routes() {
+fn repeated_path_and_version_expansions_reach_the_conflict_detector_in_order() {
     let factory = RoutePathFactory::new(Arc::new(ApplicationConfig::default()));
     let metadata = RoutePathMetadata {
         methodPath: vec!["items".into(), "items".into()],
@@ -158,6 +166,110 @@ fn repeated_path_and_version_expansions_are_not_duplicate_routes() {
     };
     assert_eq!(
         factory.create(&metadata, Some("GET")),
-        ["/v1/items", "/v2/items"]
+        [
+            "/v1/items",
+            "/v1/items",
+            "/v1/items",
+            "/v1/items",
+            "/v2/items",
+            "/v2/items"
+        ]
     );
+}
+
+#[test]
+fn route_paths_match_upstream_version_and_prefix_matrix() {
+    type Case = (
+        String,
+        Option<String>,
+        Option<Vec<Option<String>>>,
+        String,
+        Vec<String>,
+        Vec<String>,
+        Vec<String>,
+        Vec<String>,
+    );
+    let cases: Vec<Case> = serde_json::from_str(include_str!("paths-v12.6.3.json")).unwrap();
+    let config = Arc::new(ApplicationConfig::default());
+    config.setGlobalPrefixOptions(GlobalPrefixOptions {
+        exclude: ["/health", "/user/:id", "/reports/{*path}"]
+            .into_iter()
+            .map(|path| ExcludeRouteMetadata {
+                path: path.into(),
+                method: Some("GET".into()),
+            })
+            .collect(),
+    });
+    let factory = RoutePathFactory::new(config);
+    for (
+        i,
+        (globalPrefix, method, methodVersion, prefix, modulePath, ctrlPath, methodPath, expected),
+    ) in cases.into_iter().enumerate()
+    {
+        let metadata = RoutePathMetadata {
+            globalPrefix,
+            methodVersion,
+            modulePath,
+            ctrlPath,
+            methodPath,
+            versioningOptions: Some(VersioningOptions {
+                strategy: VersioningType::UriPrefix(Some(prefix)),
+                defaultVersion: vec![],
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            factory.create(&metadata, method.as_deref()),
+            expected,
+            "case {i}"
+        );
+    }
+}
+
+#[test]
+fn exclusion_matcher_tracks_upstream_decoding_and_segment_limits() {
+    use crate::router::{
+        route_conflict_detector::RoutePattern,
+        utils::{matchesExcludedPath, toExcludedPathMatcher},
+    };
+    let cases: Vec<(String, Option<usize>, String, bool)> =
+        serde_json::from_str(include_str!("exclude-v12.6.3.json")).unwrap();
+    for (pattern, limit, path, expected) in cases {
+        let compiled = RoutePattern::compile(&pattern).unwrap();
+        let matcher = toExcludedPathMatcher(&compiled, limit);
+        assert_eq!(
+            matchesExcludedPath(&matcher, &path, false, true),
+            expected,
+            "{pattern} {limit:?} {path}"
+        );
+    }
+}
+
+#[test]
+fn empty_fragment_array_produces_no_paths_but_absent_metadata_keeps_root() {
+    let factory = RoutePathFactory::new(Arc::new(ApplicationConfig::default()));
+    assert!(
+        factory
+            .appendToAllIfDefined(vec!["/api".into()], &[])
+            .is_empty()
+    );
+    assert_eq!(factory.create(&Default::default(), None), ["/"]);
+}
+
+#[test]
+fn exclusion_method_sentinels_and_relative_paths() {
+    use crate::router::utils::{isRequestMethodAll, isRouteExcluded};
+    for method in [None, Some("-1"), Some("ALL"), Some("all")] {
+        assert!(isRequestMethodAll(method))
+    }
+    assert!(!isRequestMethodAll(Some("HEAD")));
+    let rule = |method: &str| ExcludeRouteMetadata {
+        path: "/cats/:id".into(),
+        method: Some(method.into()),
+    };
+    for path in ["cats/a", "/Cats/a/"] {
+        assert!(isRouteExcluded(&[rule("get")], path, "GET"));
+        assert!(!isRouteExcluded(&[rule("GET")], path, "HEAD"));
+        assert!(isRouteExcluded(&[rule("-1")], path, "POST"));
+    }
 }

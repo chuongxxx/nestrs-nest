@@ -1,15 +1,17 @@
 use super::DynamicModule;
 use std::sync::Arc;
 
-#[derive(Clone)]
-pub struct ForwardReference(Arc<dyn Fn() -> Result<DynamicModule, String> + Send + Sync>);
-impl ForwardReference {
-    pub fn new(
-        factory: impl Fn() -> Result<DynamicModule, String> + Send + Sync + 'static,
-    ) -> Self {
+pub struct ForwardReference<T = DynamicModule>(Arc<dyn Fn() -> Result<T, String> + Send + Sync>);
+impl<T> Clone for ForwardReference<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+impl<T> ForwardReference<T> {
+    pub fn new(factory: impl Fn() -> Result<T, String> + Send + Sync + 'static) -> Self {
         Self(Arc::new(factory))
     }
-    pub fn resolve(&self) -> Result<DynamicModule, String> {
+    pub fn resolve(&self) -> Result<T, String> {
         (self.0)()
     }
 }

@@ -350,3 +350,48 @@ fn route_replacement_drops_old_user_handler_after_registry_unlock() {
     r.resolve(vec![]).unwrap();
     assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn controller_host_list_publishes_one_route_and_dispatches_each_alias() {
+    use crate::interfaces::module_definition_interface::NativeModule;
+    use crate::{NestFactory, NestFactoryOptions};
+    #[derive(Default)]
+    struct Sites;
+    #[crate::Controller(path="sites",host=["a.example","b.example","a.example"])]
+    impl Sites {
+        #[Get]
+        fn list(&self) -> String {
+            "OK".into()
+        }
+    }
+    #[derive(Default)]
+    #[crate::Module(controllers=[Sites])]
+    struct Root;
+    let app = NestFactory::create(
+        &Root::definition(),
+        NestFactoryOptions::default(),
+        Arc::new(MemoryHttpAdapter),
+    )
+    .await
+    .unwrap();
+    for (host, status) in [
+        ("a.example", 200),
+        ("B.example", 200),
+        ("other.example", 404),
+    ] {
+        let mut req = HttpRequest::new("GET", "/sites");
+        req.setHeader("host", host);
+        assert_eq!(
+            app.dispatch(req).await.unwrap().status,
+            Some(status),
+            "{host}"
+        );
+    }
+    let routes = app.getRoutes();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(
+        routes[0].hosts().collect::<Vec<_>>(),
+        ["a.example", "b.example"]
+    );
+    app.close().await.unwrap();
+}

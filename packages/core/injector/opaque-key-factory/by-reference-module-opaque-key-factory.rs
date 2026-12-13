@@ -46,7 +46,7 @@ impl ByReferenceModuleOpaqueKeyFactory {
                             module.module.registration.token,
                             module.module.registration.name.len(),
                             module.module.registration.name,
-                            module.dynamicFingerprint.as_deref().unwrap_or("")
+                            super::deep_hashed_module_opaque_key_factory::DeepHashedModuleOpaqueKeyFactory::stringify(module).unwrap_or_default()
                         )
                     } else {
                         format!(

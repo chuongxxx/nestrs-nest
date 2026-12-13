@@ -12,7 +12,7 @@ impl TestingModule {
         Self { context }
     }
     pub fn createNestApplication(self) -> NestApplication {
-        self.createNestApplicationWithAdapter(Arc::new(nest_platform_hyper::HyperHttpAdapter))
+        self.createNestApplicationWithAdapter(Arc::new(nest_platform_hyper::NodeAdapter))
     }
     pub fn createNestApplicationWithAdapter(
         self,

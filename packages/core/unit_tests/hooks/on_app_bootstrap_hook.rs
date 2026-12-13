@@ -26,3 +26,38 @@ fn failure_stops_startup_before_module_hook() {
     );
     assert_eq!(*log.lock().unwrap(), vec!["provider"]);
 }
+
+#[test]
+fn bare_executor_keeps_started_bootstrap_peers_alive() {
+    use std::{
+        sync::{Arc, mpsc},
+        time::Duration,
+    };
+    let log = Log::default();
+    let module = fixture(HookPhase::Bootstrap, &log);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let wait = gate.clone();
+    let (send, recv) = mpsc::channel();
+    add(
+        &module,
+        "peer",
+        HookPhase::Bootstrap,
+        Arc::new(move |_, _| {
+            let wait = wait.clone();
+            let send = send.clone();
+            Box::pin(async move {
+                wait.notified().await;
+                send.send(()).unwrap();
+                Ok(())
+            })
+        }),
+    );
+    add(&module, "bad", HookPhase::Bootstrap, fail("rejected"));
+    assert_eq!(
+        block_on(callModuleBootstrapHook(&module)).unwrap_err(),
+        "rejected"
+    );
+    gate.notify_one();
+    recv.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(*log.lock().unwrap(), ["provider"]);
+}

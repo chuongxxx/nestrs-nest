@@ -30,6 +30,8 @@ fn scans_methods_and_respects_shadowing() {
     let s = MetadataScanner::new();
     let p = prototype();
     assert_eq!(s.getAllMethodNames(Some(&p)).as_ref(), &["child", "parent"]);
+    assert_eq!(s.getAllFilteredMethodNames(&p).collect::<Vec<_>>(), ["child", "parent"]);
+    assert_eq!(s.scanFromPrototype(Some(&p), |name| (name != "child").then(|| name.to_owned())), ["parent"]);
 }
 #[test]
 fn caches_by_identity() {

@@ -11,5 +11,5 @@ fn logger_suppresses_only_http_contexts() {
     logger.log("visible", Some("Module"));
     logger.log("no context", None);
     logger.error("error");
-    assert_eq!(*log.lock().unwrap(), ["visible", "no context", "error"]);
+    assert_eq!(*log.lock().unwrap(), ["[Module] visible", "no context", "error"]);
 }

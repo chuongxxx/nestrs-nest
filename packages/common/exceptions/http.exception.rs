@@ -3,8 +3,28 @@ use std::{collections::BTreeMap, error::Error, fmt, sync::Arc};
 
 #[derive(Clone, Debug, Default)]
 pub struct HttpExceptionOptions {
+    pub description: Option<String>,
     pub cause: Option<Arc<dyn Error + Send + Sync>>,
     pub errorCode: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DescriptionAndOptions {
+    pub description: Option<String>,
+    pub httpExceptionOptions: HttpExceptionOptions,
+}
+impl From<HttpExceptionOptions> for DescriptionAndOptions {
+    fn from(httpExceptionOptions: HttpExceptionOptions) -> Self {
+        Self { description: httpExceptionOptions.description.clone(), httpExceptionOptions }
+    }
+}
+impl From<String> for DescriptionAndOptions {
+    fn from(description: String) -> Self {
+        Self { description: Some(description), ..Self::default() }
+    }
+}
+impl From<&str> for DescriptionAndOptions {
+    fn from(description: &str) -> Self { description.to_owned().into() }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -34,6 +54,7 @@ impl From<Vec<String>> for HttpExceptionResponse {
 
 #[derive(Clone, Debug)]
 pub struct HttpException {
+    pub name: &'static str,
     response: HttpValue,
     status: u16,
     options: HttpExceptionOptions,
@@ -49,18 +70,40 @@ impl HttpException {
         status: impl Into<u16>,
         options: HttpExceptionOptions,
     ) -> Self {
-        let response = response.into().0;
+        Self::from_response("HttpException", response.into().0, status.into(), options)
+    }
+
+    fn from_response(name: &'static str, response: HttpValue, status: u16, mut options: HttpExceptionOptions) -> Self {
+        options.errorCode = options.errorCode.filter(|code| !code.is_empty());
+        let fallback = || {
+            let bytes = name.as_bytes();
+            let mut words = Vec::new();
+            let mut i = 0;
+            while i < bytes.len() {
+                let start = i;
+                i += 1;
+                if bytes[start].is_ascii_digit() {
+                    while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; }
+                } else if bytes[start].is_ascii_uppercase() {
+                    while i < bytes.len() && bytes[i].is_ascii_lowercase() { i += 1; }
+                    if i == start + 1 { continue; }
+                } else { continue; }
+                words.push(&name[start..i]);
+            }
+            if words.is_empty() { "Error".into() } else { words.join(" ") }
+        };
         let message = match &response {
             HttpValue::String(message) => message.clone(),
             HttpValue::Object(body) => match body.get("message") {
                 Some(HttpValue::String(message)) => message.clone(),
-                _ => "Http Exception".into(),
+                _ => fallback(),
             },
-            _ => "Http Exception".into(),
+            _ => fallback(),
         };
         Self {
             response,
-            status: status.into(),
+            name,
+            status,
             options,
             message,
         }
@@ -116,13 +159,27 @@ impl HttpException {
         HttpValue::Object(body)
     }
 
+    pub fn getDescriptionFrom(input: impl Into<DescriptionAndOptions>) -> Option<String> {
+        input.into().description
+    }
+
+    pub fn getHttpExceptionOptionsFrom(input: impl Into<DescriptionAndOptions>) -> HttpExceptionOptions {
+        input.into().httpExceptionOptions
+    }
+
+    pub fn extractDescriptionAndOptionsFrom(input: impl Into<DescriptionAndOptions>) -> DescriptionAndOptions {
+        input.into()
+    }
+
     pub(crate) fn named(
+        name: &'static str,
         description: &str,
         status: u16,
         input: impl Into<HttpExceptionResponse>,
         options: HttpExceptionOptions,
     ) -> Self {
-        Self::withOptions(
+        Self::from_response(
+            name,
             Self::createBody(input, description, status, options.errorCode.as_deref()),
             status,
             options,
@@ -169,12 +226,20 @@ macro_rules! http_exception {
             pub fn new(input: impl Into<super::HttpExceptionResponse>) -> Self {
                 Self::withOptions(input, $description, super::HttpExceptionOptions::default())
             }
+            pub fn withDescriptionOrOptions(
+                input: impl Into<super::HttpExceptionResponse>,
+                options: impl Into<super::DescriptionAndOptions>,
+            ) -> Self {
+                let parsed = super::HttpException::extractDescriptionAndOptionsFrom(options);
+                Self::withOptions(input, parsed.description.as_deref().unwrap_or($description), parsed.httpExceptionOptions)
+            }
             pub fn withOptions(
                 input: impl Into<super::HttpExceptionResponse>,
                 description: &str,
                 options: super::HttpExceptionOptions,
             ) -> Self {
                 Self(super::HttpException::named(
+                    stringify!($exception),
                     description,
                     crate::HttpStatus::$status.into(),
                     input,

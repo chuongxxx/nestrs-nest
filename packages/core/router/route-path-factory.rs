@@ -3,7 +3,7 @@ use crate::{
         ApplicationConfig, ExcludeRouteMetadata, GlobalPrefixOptions, VersioningType,
     },
     router::{
-        interfaces::route_path_metadata_interface::RoutePathMetadata, utils::isRoutePatternExcluded,
+        interfaces::route_path_metadata_interface::RoutePathMetadata, utils::isRouteExcluded,
     },
 };
 use std::{
@@ -64,7 +64,6 @@ impl RoutePathFactory {
             vec![(String::new(), versions)]
         };
         let mut result = vec![];
-        let mut seen = std::collections::HashSet::new();
         for (prefix, version) in prefixes {
             let mut paths = vec![prefix.clone()];
             for part in [
@@ -72,37 +71,60 @@ impl RoutePathFactory {
                 &metadata.ctrlPath,
                 &metadata.methodPath,
             ] {
-                paths = self.appendToAllIfDefined(paths, part)
+                // The legacy metadata type represents an absent fragment as
+                // an empty Vec. An explicitly passed empty array has no paths.
+                if !part.is_empty() {
+                    paths = self.appendToAllIfDefined(paths, part);
+                }
             }
             for path in paths {
-                let unversioned = path.strip_prefix(&prefix).unwrap_or(&path);
-                let route = if metadata.globalPrefix.trim_matches('/').is_empty() {
+                let version_prefix = Self::getUriVersionPrefixOfPath(&path, &prefix);
+                let unversioned = &path[version_prefix.len()..];
+                let matches = requestMethod
+                    .filter(|_| !metadata.globalPrefix.is_empty())
+                    .map(|method| {
+                        options
+                            .exclude
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(index, rule)| {
+                                isRouteExcluded(std::slice::from_ref(rule), unversioned, method)
+                                    .then_some(index)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let route = if metadata.globalPrefix.is_empty() {
                     path.clone()
-                } else if let Some(method) = requestMethod
-                    .filter(|m| isRoutePatternExcluded(&options.exclude, unversioned, m))
-                {
-                    self.trackExcludedRoute(unversioned, method, &prefix, metadata, &options);
+                } else if !matches.is_empty() {
+                    self.trackExcludedRoute(&matches, version_prefix, metadata, &options);
                     path.clone()
                 } else {
-                    format!(
-                        "/{}{}",
-                        metadata.globalPrefix.trim_matches('/'),
-                        Self::leading_slash(&path)
-                    )
+                    let global = metadata
+                        .globalPrefix
+                        .strip_suffix('/')
+                        .unwrap_or(&metadata.globalPrefix);
+                    format!("{global}{path}")
                 };
                 let route = Self::leading_slash(&route);
                 let path = Self::normalizePath(&route);
                 let rawPath = Self::normalizePath(unversioned);
-                if seen.insert((path.clone(), rawPath.clone(), version.clone())) {
-                    result.push(RoutePathEntry {
-                        path,
-                        rawPath,
-                        version: version.clone(),
-                    });
-                }
+                result.push(RoutePathEntry {
+                    path,
+                    rawPath,
+                    version: version.clone(),
+                });
             }
         }
         result
+    }
+    // createEntries expands each URI version separately. Only strip the
+    // chosen version when it ends at a segment boundary.
+    fn getUriVersionPrefixOfPath<'a>(path: &str, prefix: &'a str) -> &'a str {
+        match path.strip_prefix(prefix) {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => prefix,
+            _ => "",
+        }
     }
     fn normalizePath(path: &str) -> String {
         if path.is_empty() || path == "/" {
@@ -135,18 +157,12 @@ impl RoutePathFactory {
         }
     }
     pub fn appendToAllIfDefined(&self, paths: Vec<String>, fragments: &[String]) -> Vec<String> {
-        if fragments.is_empty() {
-            return paths;
-        }
         paths
             .iter()
             .flat_map(|p| fragments.iter().map(move |f| Self::concatPaths(p, f)))
             .collect()
     }
     fn concatPaths(a: &str, b: &str) -> String {
-        if b.is_empty() {
-            return a.to_owned();
-        }
         format!(
             "{}{}",
             a.strip_suffix('/').unwrap_or(a),
@@ -154,7 +170,7 @@ impl RoutePathFactory {
         )
     }
     pub fn isExcludedFromGlobalPrefix(&self, unversioned: &str, method: &str) -> bool {
-        isRoutePatternExcluded(
+        isRouteExcluded(
             &self.applicationConfig.getGlobalPrefixOptions().exclude,
             unversioned,
             method,
@@ -162,8 +178,7 @@ impl RoutePathFactory {
     }
     fn trackExcludedRoute(
         &self,
-        path: &str,
-        method: &str,
+        matched: &[usize],
         prefix: &str,
         metadata: &RoutePathMetadata,
         options: &Arc<GlobalPrefixOptions>,
@@ -187,21 +202,10 @@ impl RoutePathFactory {
             tracked.options = Some(options.clone());
             tracked.entries.clear();
         }
-        let Ok(target) = super::route_conflict_detector::RoutePattern::compile(path) else {
-            return;
-        };
-        for (index, r) in options.exclude.iter().enumerate() {
-            if (super::utils::isRequestMethodAll(r.method.as_deref())
-                || r.method
-                    .as_deref()
-                    .is_some_and(|m| m.eq_ignore_ascii_case(method)))
-                && super::route_conflict_detector::RoutePattern::compile(&r.path)
-                    .is_ok_and(|p| p.overlaps(&target))
-            {
-                let v = tracked.entries.entry(index).or_default();
-                if !v.iter().any(|p| p == prefix) {
-                    v.push(prefix.into())
-                }
+        for &index in matched {
+            let v = tracked.entries.entry(index).or_default();
+            if !v.iter().any(|p| p == prefix) {
+                v.push(prefix.into())
             }
         }
     }

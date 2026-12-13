@@ -1,0 +1,757 @@
+{
+  "messages": [
+    [
+      "Mapped {/v, GET} route",
+      "Mapped {/v, GET} (version: Neutral,2) route"
+    ],
+    [
+      "Mapped {/v, POST} route",
+      "Mapped {/v, POST} (version: Neutral,2) route"
+    ],
+    [
+      "Mapped {/v, PUT} route",
+      "Mapped {/v, PUT} (version: Neutral,2) route"
+    ],
+    [
+      "Mapped {/v, DELETE} route",
+      "Mapped {/v, DELETE} (version: Neutral,2) route"
+    ],
+    [
+      "Mapped {/v, PATCH} route",
+      "Mapped {/v, PATCH} (version: Neutral,2) route"
+    ],
+    [
+      "Mapped {/v, ALL} route",
+      "Mapped {/v, ALL} (version: Neutral,2) route"
+    ],
+    [
+      "Mapped {/v, OPTIONS} route",
+      "Mapped {/v, OPTIONS} (version: Neutral,2) route"
+    ],
+    [
+      "Mapped {/v, HEAD} route",
+      "Mapped {/v, HEAD} (version: Neutral,2) route"
+    ],
+    [
+      "Mapped {/v, SEARCH} route",
+      "Mapped {/v, SEARCH} (version: Neutral,2) route"
+    ],
+    [
+      "Mapped {/v, PROPFIND} route",
+      "Mapped {/v, PROPFIND} (version: Neutral,2) route"
+    ],
+    [
+      "Mapped {/v, PROPPATCH} route",
+      "Mapped {/v, PROPPATCH} (version: Neutral,2) route"
+    ],
+    [
+      "Mapped {/v, MKCOL} route",
+      "Mapped {/v, MKCOL} (version: Neutral,2) route"
+    ],
+    [
+      "Mapped {/v, COPY} route",
+      "Mapped {/v, COPY} (version: Neutral,2) route"
+    ],
+    [
+      "Mapped {/v, MOVE} route",
+      "Mapped {/v, MOVE} (version: Neutral,2) route"
+    ],
+    [
+      "Mapped {/v, LOCK} route",
+      "Mapped {/v, LOCK} (version: Neutral,2) route"
+    ],
+    [
+      "Mapped {/v, UNLOCK} route",
+      "Mapped {/v, UNLOCK} (version: Neutral,2) route"
+    ],
+    [
+      "Mapped {/v, QUERY} route",
+      "Mapped {/v, QUERY} (version: Neutral,2) route"
+    ]
+  ],
+  "origins": [
+    [
+      "HTTPS://EXAMPLE.com:443",
+      "https://example.com"
+    ],
+    [
+      "https://bücher.example",
+      "https://xn--bcher-kva.example"
+    ],
+    [
+      "null",
+      null
+    ],
+    [
+      "https://a:99999",
+      null
+    ],
+    [
+      "https://user@a",
+      null
+    ],
+    [
+      "http://127.1:80",
+      "http://127.0.0.1"
+    ],
+    [
+      "https://[::1]:8080",
+      "https://[::1]:8080"
+    ],
+    [
+      "https://a/",
+      null
+    ],
+    [
+      "https://*.example",
+      null
+    ],
+    [
+      "https://example.com?a",
+      null
+    ],
+    [
+      "http://server:8080",
+      "http://server:8080"
+    ],
+    [
+      "wss://EXAMPLE.org:443",
+      "wss://example.org"
+    ]
+  ],
+  "nestOrigins": [
+    [
+      "https://example.com..",
+      "https://example.com.."
+    ],
+    [
+      "https://@example.org",
+      "https://example.org"
+    ],
+    [
+      "https://a,b",
+      "https://a,b"
+    ],
+    [
+      "https://example.org ",
+      "https://example.org"
+    ],
+    [
+      "https://user:pass@example.org",
+      null
+    ],
+    [
+      "https://*.example.org",
+      null
+    ]
+  ],
+  "cookies": [
+    [
+      "",
+      "sid=; Path=/"
+    ],
+    [
+      "abc",
+      "sid=abc; Path=/"
+    ],
+    [
+      "x y",
+      "sid=x%20y; Path=/"
+    ],
+    [
+      "a&b",
+      "sid=a%26b; Path=/"
+    ],
+    [
+      "Café",
+      "sid=Caf%C3%A9; Path=/"
+    ],
+    [
+      "🚀",
+      "sid=%F0%9F%9A%80; Path=/"
+    ],
+    [
+      "a;b",
+      "sid=a%3Bb; Path=/"
+    ],
+    [
+      "%",
+      "sid=%25; Path=/"
+    ],
+    [
+      "+/=",
+      "sid=%2B%2F%3D; Path=/"
+    ]
+  ],
+  "headers": [
+    [
+      {},
+      {
+        "headers": [
+          [
+            "Content-Security-Policy",
+            "default-src 'self';base-uri 'self';font-src 'self' https: data:;form-action 'self';frame-ancestors 'self';img-src 'self' data:;object-src 'none';script-src 'self';script-src-attr 'none';style-src 'self' https: 'unsafe-inline';upgrade-insecure-requests"
+          ],
+          [
+            "Cross-Origin-Opener-Policy",
+            "same-origin"
+          ],
+          [
+            "Cross-Origin-Resource-Policy",
+            "same-origin"
+          ],
+          [
+            "Origin-Agent-Cluster",
+            "?1"
+          ],
+          [
+            "Referrer-Policy",
+            "no-referrer"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=31536000; includeSubDomains"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "X-DNS-Prefetch-Control",
+            "off"
+          ],
+          [
+            "X-Download-Options",
+            "noopen"
+          ],
+          [
+            "X-Frame-Options",
+            "SAMEORIGIN"
+          ],
+          [
+            "X-Permitted-Cross-Domain-Policies",
+            "none"
+          ],
+          [
+            "X-XSS-Protection",
+            "0"
+          ]
+        ],
+        "removeHeaders": [
+          "X-Powered-By"
+        ]
+      }
+    ],
+    [
+      {
+        "xFrameOptions": false
+      },
+      {
+        "headers": [
+          [
+            "Content-Security-Policy",
+            "default-src 'self';base-uri 'self';font-src 'self' https: data:;form-action 'self';frame-ancestors 'self';img-src 'self' data:;object-src 'none';script-src 'self';script-src-attr 'none';style-src 'self' https: 'unsafe-inline';upgrade-insecure-requests"
+          ],
+          [
+            "Cross-Origin-Opener-Policy",
+            "same-origin"
+          ],
+          [
+            "Cross-Origin-Resource-Policy",
+            "same-origin"
+          ],
+          [
+            "Origin-Agent-Cluster",
+            "?1"
+          ],
+          [
+            "Referrer-Policy",
+            "no-referrer"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=31536000; includeSubDomains"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "X-DNS-Prefetch-Control",
+            "off"
+          ],
+          [
+            "X-Download-Options",
+            "noopen"
+          ],
+          [
+            "X-Permitted-Cross-Domain-Policies",
+            "none"
+          ],
+          [
+            "X-XSS-Protection",
+            "0"
+          ]
+        ],
+        "removeHeaders": [
+          "X-Powered-By"
+        ]
+      }
+    ],
+    [
+      {
+        "strictTransportSecurity": {
+          "maxAge": 0
+        }
+      },
+      {
+        "headers": [
+          [
+            "Content-Security-Policy",
+            "default-src 'self';base-uri 'self';font-src 'self' https: data:;form-action 'self';frame-ancestors 'self';img-src 'self' data:;object-src 'none';script-src 'self';script-src-attr 'none';style-src 'self' https: 'unsafe-inline';upgrade-insecure-requests"
+          ],
+          [
+            "Cross-Origin-Opener-Policy",
+            "same-origin"
+          ],
+          [
+            "Cross-Origin-Resource-Policy",
+            "same-origin"
+          ],
+          [
+            "Origin-Agent-Cluster",
+            "?1"
+          ],
+          [
+            "Referrer-Policy",
+            "no-referrer"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=0; includeSubDomains"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "X-DNS-Prefetch-Control",
+            "off"
+          ],
+          [
+            "X-Download-Options",
+            "noopen"
+          ],
+          [
+            "X-Frame-Options",
+            "SAMEORIGIN"
+          ],
+          [
+            "X-Permitted-Cross-Domain-Policies",
+            "none"
+          ],
+          [
+            "X-XSS-Protection",
+            "0"
+          ]
+        ],
+        "removeHeaders": [
+          "X-Powered-By"
+        ]
+      }
+    ],
+    [
+      {
+        "contentSecurityPolicy": false
+      },
+      {
+        "headers": [
+          [
+            "Cross-Origin-Opener-Policy",
+            "same-origin"
+          ],
+          [
+            "Cross-Origin-Resource-Policy",
+            "same-origin"
+          ],
+          [
+            "Origin-Agent-Cluster",
+            "?1"
+          ],
+          [
+            "Referrer-Policy",
+            "no-referrer"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=31536000; includeSubDomains"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "X-DNS-Prefetch-Control",
+            "off"
+          ],
+          [
+            "X-Download-Options",
+            "noopen"
+          ],
+          [
+            "X-Frame-Options",
+            "SAMEORIGIN"
+          ],
+          [
+            "X-Permitted-Cross-Domain-Policies",
+            "none"
+          ],
+          [
+            "X-XSS-Protection",
+            "0"
+          ]
+        ],
+        "removeHeaders": [
+          "X-Powered-By"
+        ]
+      }
+    ],
+    [
+      {
+        "xPoweredBy": false
+      },
+      {
+        "headers": [
+          [
+            "Content-Security-Policy",
+            "default-src 'self';base-uri 'self';font-src 'self' https: data:;form-action 'self';frame-ancestors 'self';img-src 'self' data:;object-src 'none';script-src 'self';script-src-attr 'none';style-src 'self' https: 'unsafe-inline';upgrade-insecure-requests"
+          ],
+          [
+            "Cross-Origin-Opener-Policy",
+            "same-origin"
+          ],
+          [
+            "Cross-Origin-Resource-Policy",
+            "same-origin"
+          ],
+          [
+            "Origin-Agent-Cluster",
+            "?1"
+          ],
+          [
+            "Referrer-Policy",
+            "no-referrer"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=31536000; includeSubDomains"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "X-DNS-Prefetch-Control",
+            "off"
+          ],
+          [
+            "X-Download-Options",
+            "noopen"
+          ],
+          [
+            "X-Frame-Options",
+            "SAMEORIGIN"
+          ],
+          [
+            "X-Permitted-Cross-Domain-Policies",
+            "none"
+          ],
+          [
+            "X-XSS-Protection",
+            "0"
+          ]
+        ],
+        "removeHeaders": []
+      }
+    ],
+    [
+      {
+        "crossOriginEmbedderPolicy": true
+      },
+      {
+        "headers": [
+          [
+            "Content-Security-Policy",
+            "default-src 'self';base-uri 'self';font-src 'self' https: data:;form-action 'self';frame-ancestors 'self';img-src 'self' data:;object-src 'none';script-src 'self';script-src-attr 'none';style-src 'self' https: 'unsafe-inline';upgrade-insecure-requests"
+          ],
+          [
+            "Cross-Origin-Embedder-Policy",
+            "require-corp"
+          ],
+          [
+            "Cross-Origin-Opener-Policy",
+            "same-origin"
+          ],
+          [
+            "Cross-Origin-Resource-Policy",
+            "same-origin"
+          ],
+          [
+            "Origin-Agent-Cluster",
+            "?1"
+          ],
+          [
+            "Referrer-Policy",
+            "no-referrer"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=31536000; includeSubDomains"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "X-DNS-Prefetch-Control",
+            "off"
+          ],
+          [
+            "X-Download-Options",
+            "noopen"
+          ],
+          [
+            "X-Frame-Options",
+            "SAMEORIGIN"
+          ],
+          [
+            "X-Permitted-Cross-Domain-Policies",
+            "none"
+          ],
+          [
+            "X-XSS-Protection",
+            "0"
+          ]
+        ],
+        "removeHeaders": [
+          "X-Powered-By"
+        ]
+      }
+    ],
+    [
+      {
+        "xFrameOptions": {
+          "action": "DENY"
+        }
+      },
+      {
+        "headers": [
+          [
+            "Content-Security-Policy",
+            "default-src 'self';base-uri 'self';font-src 'self' https: data:;form-action 'self';frame-ancestors 'self';img-src 'self' data:;object-src 'none';script-src 'self';script-src-attr 'none';style-src 'self' https: 'unsafe-inline';upgrade-insecure-requests"
+          ],
+          [
+            "Cross-Origin-Opener-Policy",
+            "same-origin"
+          ],
+          [
+            "Cross-Origin-Resource-Policy",
+            "same-origin"
+          ],
+          [
+            "Origin-Agent-Cluster",
+            "?1"
+          ],
+          [
+            "Referrer-Policy",
+            "no-referrer"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=31536000; includeSubDomains"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "X-DNS-Prefetch-Control",
+            "off"
+          ],
+          [
+            "X-Download-Options",
+            "noopen"
+          ],
+          [
+            "X-Frame-Options",
+            "DENY"
+          ],
+          [
+            "X-Permitted-Cross-Domain-Policies",
+            "none"
+          ],
+          [
+            "X-XSS-Protection",
+            "0"
+          ]
+        ],
+        "removeHeaders": [
+          "X-Powered-By"
+        ]
+      }
+    ],
+    [
+      {
+        "xFrameOptions": {
+          "action": "invalid"
+        }
+      },
+      null
+    ],
+    [
+      {
+        "contentSecurityPolicy": {
+          "directives": {
+            "scriptSrc": [
+              "'none'"
+            ],
+            "styleSrc": null
+          }
+        }
+      },
+      {
+        "headers": [
+          [
+            "Content-Security-Policy",
+            "default-src 'self';base-uri 'self';font-src 'self' https: data:;form-action 'self';frame-ancestors 'self';img-src 'self' data:;object-src 'none';script-src 'none';script-src-attr 'none';upgrade-insecure-requests"
+          ],
+          [
+            "Cross-Origin-Opener-Policy",
+            "same-origin"
+          ],
+          [
+            "Cross-Origin-Resource-Policy",
+            "same-origin"
+          ],
+          [
+            "Origin-Agent-Cluster",
+            "?1"
+          ],
+          [
+            "Referrer-Policy",
+            "no-referrer"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=31536000; includeSubDomains"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "X-DNS-Prefetch-Control",
+            "off"
+          ],
+          [
+            "X-Download-Options",
+            "noopen"
+          ],
+          [
+            "X-Frame-Options",
+            "SAMEORIGIN"
+          ],
+          [
+            "X-Permitted-Cross-Domain-Policies",
+            "none"
+          ],
+          [
+            "X-XSS-Protection",
+            "0"
+          ]
+        ],
+        "removeHeaders": [
+          "X-Powered-By"
+        ]
+      }
+    ],
+    [
+      {
+        "contentSecurityPolicy": {
+          "directives": {
+            "scriptSrc": "'self'; x"
+          }
+        }
+      },
+      null
+    ],
+    [
+      {
+        "referrerPolicy": {
+          "policy": "no-referrer"
+        }
+      },
+      {
+        "headers": [
+          [
+            "Content-Security-Policy",
+            "default-src 'self';base-uri 'self';font-src 'self' https: data:;form-action 'self';frame-ancestors 'self';img-src 'self' data:;object-src 'none';script-src 'self';script-src-attr 'none';style-src 'self' https: 'unsafe-inline';upgrade-insecure-requests"
+          ],
+          [
+            "Cross-Origin-Opener-Policy",
+            "same-origin"
+          ],
+          [
+            "Cross-Origin-Resource-Policy",
+            "same-origin"
+          ],
+          [
+            "Origin-Agent-Cluster",
+            "?1"
+          ],
+          [
+            "Referrer-Policy",
+            "no-referrer"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=31536000; includeSubDomains"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "X-DNS-Prefetch-Control",
+            "off"
+          ],
+          [
+            "X-Download-Options",
+            "noopen"
+          ],
+          [
+            "X-Frame-Options",
+            "SAMEORIGIN"
+          ],
+          [
+            "X-Permitted-Cross-Domain-Policies",
+            "none"
+          ],
+          [
+            "X-XSS-Protection",
+            "0"
+          ]
+        ],
+        "removeHeaders": [
+          "X-Powered-By"
+        ]
+      }
+    ],
+    [
+      {
+        "frameguard": false
+      },
+      null
+    ]
+  ]
+}

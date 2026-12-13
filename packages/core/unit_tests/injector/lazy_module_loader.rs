@@ -311,7 +311,7 @@ fn silent_load_does_not_change_application_logger_or_subsequent_loads() {
             .lock()
             .unwrap()
             .iter()
-            .any(|s| s == "Lazy module initialized: Loud")
+            .any(|s| s == "Loud dependencies initialized")
     );
 }
 #[test]
@@ -804,7 +804,9 @@ fn failed_lazy_provider_enhancer_removes_retained_transient_slots() {
         },
     );
     enhancer.registration.scope = Scope::TRANSIENT;
-    let wrapper = target.addInjectable(enhancer.registration, Some(&InjectionToken::named("host")));
+    let wrapper = target.addInjectable(enhancer.registration, None);
+    target.getProviderByKey(&InjectionToken::named("host")).unwrap()
+        .addEnhancerMetadata(wrapper.clone());
     wrapper.set_native_constructor(enhancer.constructor.take().unwrap());
     let before = logger.getDependents().len();
     assert!(load_def(&loader, def).is_err());
@@ -864,4 +866,33 @@ async fn tokio_concurrent_lazy_loads_and_retry() {
             .await
             .is_ok()
     );
+}
+
+#[tokio::test]
+async fn overlapping_failure_is_shared_then_next_call_retries() {
+    let app = NestFactory::createApplicationContext(
+        &ModuleDefinition::static_module(ModuleMetadata::new::<Root>("Root")),
+        Default::default(),
+    ).await.unwrap();
+    let loader = app_loader(&app);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let mut lazy = ModuleMetadata::new::<Lazy>("Lazy");
+    lazy.providers.push(factory("once", vec![], move |_| {
+        if observed.fetch_add(1, Ordering::SeqCst) == 0 {
+            Err("first load failed".into())
+        } else {
+            Ok(Arc::new(17u32))
+        }
+    }));
+    let definition = ModuleDefinition::static_module(lazy);
+    let load = || loader.load(|| async { Ok(definition.clone()) }, options());
+    let (a,b) = tokio::join!(load(), load());
+    let message = a.err().unwrap();
+    assert!(message.contains("first load failed"));
+    assert_eq!(b.err().unwrap(), message);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let reference = load().await.unwrap();
+    assert_eq!(*get_u32(&reference, "once"), 17);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }

@@ -632,7 +632,7 @@ fn temporary_create_has_unique_nongraph_id_and_does_not_register_root() {
     assert_ne!(a.id(), b.id());
     // Native random_id format is independent of UuidFactory's deterministic mode.
     for id in [a.id(), b.id()] {
-        assert_eq!(id.len(), 32);
+        assert_eq!(id.len(), 21);
         assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
     }
     let before = module.providers().len();

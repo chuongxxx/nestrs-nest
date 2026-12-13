@@ -68,7 +68,7 @@ async fn kafka_publishes_replies_and_preserves_headers() {
     client
         .emit(
             json!(event),
-            json!(17),
+            json!({"key":"event","value":17,"partition":0,"headers":{"kind":"sample"}}),
             [("trace".into(), "abc".into())].into(),
         )
         .await
@@ -77,8 +77,40 @@ async fn kafka_publishes_replies_and_preserves_headers() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(event, json!(17));
+    // The upstream parser leaves scalar payloads as text.
+    assert_eq!(event, json!("17"));
+    assert_eq!(metadata.get("kind").unwrap(), "sample");
     assert_eq!(metadata.get("trace").unwrap(), "abc");
     client.close().await.unwrap();
     transport.close().await.unwrap();
+}
+
+#[test]
+fn kafka_codec_keeps_scalar_text_and_distinguishes_application_objects() {
+    use nest_microservices::{KafkaParser, KafkaRequestSerializer};
+    use rdkafka::message::Headers;
+    for text in ["123", "true", "null", "{bad", " [1]"] {
+        assert_eq!(KafkaParser::decode(Some(text.as_bytes())), json!(text));
+    }
+    assert_eq!(KafkaParser::decode(Some(b"[1]")), json!([1]));
+    assert_eq!(KafkaParser::decode(Some(&[0, 255])), json!([0, 255]));
+    let raw = json!({"value":1,"user":2});
+    let packet = KafkaRequestSerializer::serialize(raw.clone(), Default::default(), 100).unwrap();
+    assert_eq!(KafkaParser::decode(packet.value.as_deref()), raw);
+    let packet = KafkaRequestSerializer::serialize(
+        json!({"key":"k","headers":{"kind":["a","b"]},"value":"v"}),
+        Default::default(),
+        100,
+    )
+    .unwrap();
+    assert_eq!(packet.headers.count(), 2);
+    assert_eq!(packet.key.as_deref(), Some(b"k".as_slice()));
+    assert!(
+        KafkaRequestSerializer::serialize(
+            json!({"value":"a","headers":{"x":vec![0;10001]}}),
+            Default::default(),
+            65536
+        )
+        .is_err()
+    );
 }

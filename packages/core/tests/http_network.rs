@@ -154,6 +154,7 @@ async fn app() -> NestApplication {
         &Root::definition(),
         NestFactoryOptions {
             workers: 4,
+            rawBody: true,
             ..Default::default()
         },
     )
@@ -188,6 +189,7 @@ async fn socket_json_dto_and_protocol_errors() {
     let app = app().await;
     let addr = app.listenWithHost(0, "127.0.0.1").await.unwrap();
     assert_eq!(app.getUrl().await.unwrap(), format!("http://{addr}"));
+    assert_eq!(app.host().await, Some(addr.ip().to_string()));
     assert!(app.listenWithHost(0, "127.0.0.1").await.is_err());
     let data = r#"{"name":"Ada","count":3}"#;
     for path in ["/api/echo", "/api/wrapped", "/api/property"] {
@@ -267,7 +269,7 @@ async fn socket_json_dto_and_protocol_errors() {
         2
     );
     app.close().await.unwrap();
-    assert!(app.getHttpServer().await.is_none());
+    assert!(app.getHttpAddress().await.is_none());
     assert!(TcpStream::connect(addr).await.is_err());
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -389,5 +391,50 @@ async fn runtime_lazy_loaders_share_one_initialization() {
         .unwrap();
     assert!(Arc::ptr_eq(&a, &b));
     assert_eq!(LAZY_COUNT.load(Ordering::SeqCst), 1);
+    app.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn listen_string_ports_callback_and_stream_completion_are_ordered() {
+    let app = app().await;
+    let server = app.getHttpServer().unwrap();
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let prepared = events.clone();
+    app.setOnResponsePrepared(Some(Arc::new(move |_,_| prepared.lock().unwrap().push("ready"))));
+    let finished = events.clone();
+    app.setOnResponseHook(Some(Arc::new(move |req,_| {
+        if req.path == "/scoped/stream" { finished.lock().unwrap().push("finish"); }
+    })));
+    assert!(app.listenWithCallback("65536",None,||panic!("invalid port")).await.is_err());
+    let address = app.httpAdapter().listenWithCallback("0",Some("127.0.0.1"),||events.lock().unwrap().push("bound")).await.unwrap();
+    assert_eq!(app.getHttpAddress().await,Some(address));
+    assert!(Arc::ptr_eq(&server, &app.getHttpServer().unwrap()));
+    let (h, body) = send(address,"GET","/scoped/stream","localhost","","").await;
+    assert!(h.starts_with("HTTP/1.1 200"),"{h}");
+    assert!(body.contains("first") && body.contains("second"));
+    app.close().await.unwrap();
+    assert_eq!(*events.lock().unwrap(),["bound","ready","finish"]);
+}
+
+#[tokio::test]
+async fn explicit_parser_uses_first_matching_type_limit_and_middleware_boundary() {
+    use nest_core::adapters::BodyParserType;
+    let app = NestFactory::createHttp(&Root::definition(), NestFactoryOptions {
+        bodyParser: false, rawBody: true, ..Default::default()
+    }).await.unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let before = count.clone();
+    app.r#use(Arc::new(move |_,_,next| { before.fetch_add(1,Ordering::SeqCst); next() })).unwrap();
+    let media = "application/x-test";
+    app.useBodyParserFor(BodyParserType::Json,Some(media),Some(32)).unwrap()
+        .useBodyParserFor(BodyParserType::Raw,Some(media),None).unwrap();
+    let after = count.clone();
+    app.r#use(Arc::new(move |_,_,next| { after.fetch_add(10,Ordering::SeqCst); next() })).unwrap();
+    let addr = app.listenWithHost("0","127.0.0.1").await.unwrap();
+    for (data,status) in [("{","400"),("123456789012345678901234567890123","413"),(r#"{"name":"ok","count":2}"#,"201")] {
+        let (h,body) = send(addr,"POST","/api/echo","localhost",media,data).await;
+        assert!(h.starts_with(&format!("HTTP/1.1 {status}")),"{h} {body}");
+    }
+    assert_eq!(count.load(Ordering::SeqCst),13);
     app.close().await.unwrap();
 }

@@ -1,0 +1,12 @@
+[
+[{"comment":"alive\r\nnext"},": alive\n: next\n\n"],
+[{"type":"up\nx","data":"a\rb\n"},"event: upx\nid: 1\ndata: a\ndata: b\ndata: \n\n"],
+[{"id":"","data":"data"},"id: \ndata: data\n\n"],
+[{"id":"7\r\n","retry":0},"id: 7\nretry: 0\n\n"],
+[{"comment":"","data":null},"id: 2\n: \n\n"],
+[{"data":{"a":1,"b":true}},"id: 3\ndata: {\"a\":1,\"b\":true}\n\n"],
+[{"data":["a","b"]},"id: 4\ndata: [\"a\",\"b\"]\n\n"],
+[{"data":""},"id: 5\ndata: \n\n"],
+[{},"id: 6\n\n"],
+[{"comment":"end"},": end\n\n"]
+]

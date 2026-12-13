@@ -1,8 +1,24 @@
 use super::routes_mapper::RouteInfo;
+pub fn assignToken(name: Option<&str>) -> String {
+    name.map(str::to_owned)
+        .unwrap_or_else(nest_common::utils::random_string_generator::randomStringGenerator)
+}
+pub fn copyMetadata(
+    source: &[nest_common::NativeMetadataEntry],
+) -> Vec<nest_common::NativeMetadataEntry> {
+    source
+        .iter()
+        .filter(|entry| matches!(entry.method.as_deref(), None | Some("use" | "r#use")))
+        .cloned()
+        .collect()
+}
 use crate::{
     adapters::HttpRequest,
     application_config::{VersioningOptions, VersioningType},
-    router::{route_conflict_detector::RoutePattern, utils::isRequestMethodAll},
+    router::{
+        route_conflict_detector::RoutePattern,
+        utils::{isRequestMethodAll, matchesExcludedPath, toExcludedPathMatcher},
+    },
 };
 pub fn isStaticPath(path: &str) -> bool {
     !path.contains([
@@ -52,6 +68,12 @@ pub fn isSafeExclusionPath(path: &str) -> bool {
         }
         i += 3;
     }
+    if !pathname.contains('%') {
+        return true;
+    }
+    if crate::router::route_conflict_detector::decode(pathname).is_err() {
+        return false;
+    }
     let lower = pathname.to_ascii_lowercase();
     !["%e2%80%a8", "%e2%80%a9"].iter().any(|x| lower.contains(x))
 }
@@ -80,13 +102,17 @@ pub fn getMediaTypeVersion<'a>(
     headers: impl IntoIterator<Item = &'a str>,
     key: &str,
 ) -> Option<String> {
-    if key.is_empty() {
-        return None;
-    }
     for header in headers {
         for media in splitOutsideQuotes(header, ',') {
             for parameter in splitOutsideQuotes(media, ';').into_iter().skip(1) {
-                if let Some(version) = parameter.trim().strip_prefix(key) {
+                // ECMAScript trim includes BOM and excludes NEXT LINE.
+                let parameter = parameter.trim_matches(|c: char| {
+                    nest_common::utils::shared::isJsWhitespace(c)
+                });
+                if let Some(version) = parameter.strip_prefix(key) {
+                    if version == "\"" {
+                        return Some(String::new());
+                    }
                     if let Some(quoted) =
                         version.strip_prefix('"').and_then(|v| v.strip_suffix('"'))
                     {
@@ -134,10 +160,11 @@ pub fn getRequestedVersions(req: &HttpRequest, options: &VersioningOptions) -> O
                 .collect(),
         ),
         VersioningType::Custom => None,
-        VersioningType::CustomExtractor(extractor) => Some(match &req.preparedVersion {
-            Some((prepared, versions)) if prepared == extractor => versions.clone(),
-            _ => extractor.extract(req),
-        }),
+        VersioningType::CustomExtractor(extractor) => match &req.preparedVersion {
+            Some((prepared, versions)) if prepared == extractor => Some(versions.clone()),
+            _ => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| extractor.extract(req)))
+                .ok(),
+        },
     }
 }
 /// Evaluate versions once per request. For an exclusion all requested versions must
@@ -198,8 +225,12 @@ pub fn matchesRequestedVersion(
 }
 #[derive(Clone)]
 pub struct CompiledRoute {
+    // All served aliases and versions of one logical route share this identity.
+    pub(crate) logical: Option<std::sync::Arc<RouteInfo>>,
+    matching: crate::adapters::HttpRouteMatchingOptions,
     pub(crate) info: RouteInfo,
     pattern: RoutePattern,
+    pub(super) rawTarget: bool,
     prefix: bool,
     caseSensitive: bool,
     pathOptions: crate::adapters::HttpSecurityRouteMatchingOptions,
@@ -208,8 +239,11 @@ impl CompiledRoute {
     pub fn new(info: RouteInfo) -> Result<Self, String> {
         // Bare string `forRoutes` covers children as well; an explicit method is exact.
         let prefix = info.method.is_none() && isStaticPath(&info.path);
-        let pattern = RoutePattern::compile(&info.path)?;
+        let pattern = RoutePattern::compileMiddleware(&info.path)?;
         Ok(Self {
+            rawTarget: false,
+            logical: None,
+            matching: Default::default(),
             info,
             pattern,
             prefix,
@@ -221,7 +255,17 @@ impl CompiledRoute {
         })
     }
     pub fn withCaseSensitivity(mut self, caseSensitive: bool) -> Self {
+        self.matching.caseSensitive = caseSensitive;
         self.caseSensitive = caseSensitive;
+        self
+    }
+    pub(crate) fn withMatchingOptions(
+        mut self,
+        options: crate::adapters::HttpRouteMatchingOptions,
+    ) -> Self {
+        self.matching = options;
+        self.caseSensitive = options.caseSensitive
+            || (options.caseSensitiveParamSuffix && self.pattern.hasCasedTextAfterParam());
         self
     }
     pub(crate) fn withPathOptions(
@@ -255,10 +299,86 @@ impl CompiledRoute {
     ) -> bool {
         (isRequestMethodAll(self.info.method.as_deref())
             || self.info.method.as_deref() == Some(method))
-            && self
-                .pattern
-                .matchesExact(path, max_param_length)
-                .is_ok_and(|matched| matched.is_some())
+            && matchesExcludedPath(
+                &toExcludedPathMatcher(&self.pattern, max_param_length),
+                path,
+                true,
+                false,
+            )
+    }
+    /// A mounted handler sees a relative URL. next() still captures the
+    /// original request, including the mount point and query.
+    pub(crate) fn mountedRequest(
+        &self,
+        request: &HttpRequest,
+    ) -> Result<Option<HttpRequest>, String> {
+        Ok(self.mountView(request)?.map(|view| {
+            let mut mounted = request.clone();
+            mounted.path = view.path;
+            mounted.params = view.params;
+            mounted
+        }))
+    }
+    pub(super) fn mountView(
+        &self,
+        request: &HttpRequest,
+    ) -> Result<Option<nest_common::contracts::http::RequestMount>, String> {
+        let path = pathname(&request.path, self.matching);
+        let query = &request.path[path.len()..];
+        let (end, params) = if self.prefix {
+            if !self.matchesMount(request)? {
+                return Ok(None);
+            }
+            (self.info.path.trim_end_matches('/').len(), None)
+        } else {
+            // A parameterized mount consumes complete segments. Bound the
+            // search by the number of segments in the pattern for plain params.
+            let mut found = None;
+            let wildcard = self.info.path.contains('*') || self.info.path.contains('{');
+            let segments = self.info.path.matches('/').count();
+            for (index, end) in path
+                .match_indices('/')
+                .skip(1)
+                .map(|(i, _)| i)
+                .chain(std::iter::once(path.len()))
+                .enumerate()
+            {
+                if !wildcard && index >= segments {
+                    break;
+                }
+                if let Some(params) = self.pattern.matchesWithOptions(
+                    &path[..end],
+                    self.caseSensitive,
+                    false,
+                    self.pathOptions.maxParamLength,
+                )? {
+                    found = Some((end, Some(params)));
+                    if !wildcard {
+                        break;
+                    }
+                }
+            }
+            let Some(found) = found else {
+                return Ok(None);
+            };
+            found
+        };
+        let rest = path.get(end..).unwrap_or_default();
+        let path = if rest.starts_with('/') {
+            format!("{rest}{query}")
+        } else {
+            format!("/{rest}{query}")
+        };
+        Ok(Some(nest_common::contracts::http::RequestMount {
+            path,
+            params: params.unwrap_or_default(),
+        }))
+    }
+    pub(super) fn coversStaticMount(&self, path: &str) -> bool {
+        // Only compare exact patterns, even for bare-string subtree mounts.
+        self.pattern
+            .matchesWithOptions(path, true, true, None)
+            .is_ok_and(|m| m.is_some())
     }
     pub fn matchesMount(&self, req: &HttpRequest) -> Result<bool, String> {
         self.matchesMethod(req, true)
@@ -271,10 +391,11 @@ impl CompiledRoute {
         if !matchesMethod {
             return Ok(false);
         }
+        let path = routePath(&req.path, self.matching);
         if self
             .pattern
             .matchesWithOptions(
-                &req.path,
+                path,
                 self.caseSensitive,
                 self.pathOptions.ignoreTrailingSlash,
                 self.pathOptions.maxParamLength,
@@ -283,10 +404,13 @@ impl CompiledRoute {
         {
             return Ok(true);
         }
+        if self.info.method.is_none() && !self.prefix && !self.info.path.contains('*') {
+            // Bare parameterized paths use segment boundaries like use().
+            // Explicit ALL and exclusions remain anchored to the entire URL.
+            return Ok(self.mountView(req)?.is_some());
+        }
         if self.prefix {
-            return Ok(self
-                .pattern
-                .matchesStaticPrefix(&req.path, self.caseSensitive));
+            return Ok(self.pattern.matchesStaticPrefix(path, self.caseSensitive));
         }
         Ok(false)
     }
@@ -300,10 +424,18 @@ pub fn compileExcludedPath(mut info: RouteInfo) -> Result<CompiledRoute, String>
     if info.path.len() > 1 {
         info.path = stripEndSlashes(&info.path).to_owned();
     }
+    if !info.path.starts_with('/') && !info.path.starts_with("{/") {
+        info.path.insert(0, '/');
+    }
     CompiledRoute::new(info)
 }
 pub fn mapToExcludeRoute(routes: Vec<RouteInfo>) -> Result<Vec<CompiledRoute>, String> {
-    routes.into_iter().map(compileExcludedPath).collect()
+    // Nest's standalone helper is insensitive. The builder always supplies
+    // adapter options and CSRF uses its own strict comparison.
+    routes
+        .into_iter()
+        .map(|route| compileExcludedPath(route).map(|r| r.withCaseSensitivity(false)))
+        .collect()
 }
 pub fn isMiddlewareRouteExcluded(
     exclude: &[CompiledRoute],
@@ -316,11 +448,108 @@ pub fn isMiddlewareRouteExcludedWithVersion(
     req: &HttpRequest,
     versioning: Option<&VersioningOptions>,
 ) -> bool {
-    if exclude.is_empty() || !isSafeExclusionPath(&req.path) {
+    isMiddlewareRouteExcludedForRoutes(exclude, req, versioning, &[])
+}
+fn pathname(path: &str, options: crate::adapters::HttpRouteMatchingOptions) -> &str {
+    path.split(|c| c == '?' || (options.useSemicolonDelimiter && c == ';'))
+        .next()
+        .unwrap_or(path)
+}
+pub(crate) fn routePath(path: &str, options: crate::adapters::HttpRouteMatchingOptions) -> &str {
+    let path = pathname(path, options);
+    if options.removesTrailingSlash && path.len() > 1 {
+        path.strip_suffix('/').unwrap_or(path)
+    } else {
+        path
+    }
+}
+fn servesTrailingSlashByAnyRoute(route: &CompiledRoute) -> bool {
+    route.pathOptions.ignoreTrailingSlash && !route.matching.removesTrailingSlash
+}
+pub(crate) fn isMiddlewareRouteExcludedForRoutes(
+    exclude: &[CompiledRoute],
+    req: &HttpRequest,
+    versioning: Option<&VersioningOptions>,
+    served: &[crate::router::interfaces::resolved_route_interface::ResolvedRoute],
+) -> bool {
+    let Some(first) = exclude.first() else {
+        return false;
+    };
+    let pathname = pathname(&req.path, first.matching);
+    if !first.rawTarget && !isSafeExclusionPath(pathname) {
         return false;
     }
+    isMiddlewareRouteExcludedRaw(exclude, req, versioning, served)
+}
+/// For adapters that route the original target without decoding delimiters.
+/// Native dispatch and CSRF keep their stricter canonicalization checks.
+pub fn isMiddlewareRouteExcludedRaw(
+    exclude: &[CompiledRoute],
+    req: &HttpRequest,
+    versioning: Option<&VersioningOptions>,
+    served: &[crate::router::interfaces::resolved_route_interface::ResolvedRoute],
+) -> bool {
+    let Some(first) = exclude.first() else {
+        return false;
+    };
+    let pathname = pathname(&req.path, first.matching);
+    if !req.path.starts_with('/')
+        || req.path.contains('#')
+        || pathname.contains(['\r', '\n', '\u{2028}', '\u{2029}'])
+    {
+        return false;
+    }
+    if pathname.contains('%') {
+        let lower = pathname.to_ascii_lowercase();
+        if ["%0a", "%0d", "%e2%80%a8", "%e2%80%a9"]
+            .iter()
+            .any(|s| lower.contains(s))
+        {
+            return false;
+        }
+    }
     let mut versionMatches = createRequestedVersionMatcher(req, versioning);
-    exclude
-        .iter()
-        .any(|route| route.matches(req).unwrap_or(false) && versionMatches(&route.info.version))
+    let method_matches = |method: Option<&str>| {
+        isRequestMethodAll(method)
+            || method == Some(req.method.as_str())
+            || (req.method == "HEAD" && method == Some("GET"))
+    };
+    let mut excluded = |path: &str, exact: bool| {
+        exclude.iter().any(|route| {
+            method_matches(route.info.method.as_deref())
+                && matchesExcludedPath(
+                    &toExcludedPathMatcher(&route.pattern, route.pathOptions.maxParamLength),
+                    path,
+                    route.caseSensitive,
+                    !exact && route.pathOptions.ignoreTrailingSlash,
+                )
+                && versionMatches(&route.info.version)
+        })
+    };
+    if !excluded(pathname, false) {
+        return false;
+    }
+    if !first.pathOptions.ignoreTrailingSlash || pathname.len() <= 1 || !pathname.ends_with('/') {
+        return true;
+    }
+    let stripped = stripEndSlashes(pathname);
+    if !excluded(stripped, false) {
+        return false;
+    }
+    // A slash-only alternative may win before the route that also serves
+    // the shorter path. Require an explicit match for that alternative.
+    if !servesTrailingSlashByAnyRoute(first) {
+        return true;
+    }
+    let another = served.iter().any(|route| {
+        if !method_matches(Some(route.method.as_str())) || isStaticPath(&route.path) {
+            return false;
+        }
+        let sensitive = first.matching.caseSensitive
+            || (first.matching.caseSensitiveParamSuffix && route.pattern.hasCasedTextAfterParam());
+        let matcher = toExcludedPathMatcher(&route.pattern, None);
+        matchesExcludedPath(&matcher, pathname, sensitive, true)
+            && !matchesExcludedPath(&matcher, stripped, sensitive, true)
+    });
+    !another || excluded(pathname, true)
 }

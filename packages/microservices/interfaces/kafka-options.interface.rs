@@ -76,11 +76,7 @@ pub(crate) fn asKafkaPayload(value: Value) -> Option<Vec<u8>> {
     }
 }
 pub(crate) fn fromKafkaPayload(value: Option<&[u8]>) -> Value {
-    let Some(value) = value else {
-        return Value::Null;
-    };
-    serde_json::from_slice(value)
-        .unwrap_or_else(|_| String::from_utf8_lossy(value).into_owned().into())
+    crate::KafkaParser::decode(value)
 }
 pub(crate) fn userHeaders(metadata: PacketMetadata) -> OwnedHeaders {
     metadata

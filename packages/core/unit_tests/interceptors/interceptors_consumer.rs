@@ -152,3 +152,34 @@ fn cancelling_a_cold_subscription_drops_only_its_producer() {
     drop(second);
     assert_eq!(dropped.load(Ordering::Relaxed), 2);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continuation_restores_scope_at_handle_time_across_tasks() {
+    let interceptor: NestInterceptor = Arc::new(|_, next| {
+        Box::pin(async move {
+            let pending = withAsyncScope(Arc::new(17usize), async move { next() }).await;
+            assert_eq!(*currentAsyncScope::<usize>().unwrap(), 3);
+            let result = tokio::spawn(withAsyncScope(Arc::new(29usize), pending))
+                .await
+                .unwrap();
+            assert_eq!(*currentAsyncScope::<usize>().unwrap(), 3);
+            result
+        })
+    });
+    let next: CallHandler = Arc::new(|| {
+        let before = currentAsyncScope::<usize>().unwrap();
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            assert!(Arc::ptr_eq(&before, &currentAsyncScope::<usize>().unwrap()));
+            Ok(before as Instance)
+        })
+    });
+    let value = withAsyncScope(
+        Arc::new(3usize),
+        InterceptorsConsumer.intercept(vec![interceptor], vec![], None, None, next, None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(*value.downcast::<usize>().unwrap(), 17);
+    assert!(currentAsyncScope::<usize>().is_none());
+}

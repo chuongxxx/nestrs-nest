@@ -15,6 +15,25 @@ pub struct ConfigurableModuleAsyncOptions<T, D = DynamicModule> {
 }
 
 impl<T: Send + Sync + 'static, D> ConfigurableModuleAsyncOptions<T, D> {
+    /// Adapt the options value while retaining the original DI graph.
+    pub fn map<U: Send + Sync + 'static>(
+        self,
+        transform: impl Fn(T) -> U + Send + Sync + 'static,
+    ) -> ConfigurableModuleAsyncOptions<U, D> {
+        let factory = self.useFactory;
+        let transform = Arc::new(transform);
+        ConfigurableModuleAsyncOptions {
+            imports: self.imports,
+            inject: self.inject,
+            providers: self.providers,
+            provideInjectionTokensFrom: self.provideInjectionTokensFrom,
+            useFactory: Arc::new(move |args| {
+                let pending = factory(args);
+                let transform = transform.clone();
+                Box::pin(async move { Ok(transform(pending.await?)) })
+            }),
+        }
+    }
     pub fn useFactory<F, Fut>(inject: Vec<OptionalFactoryDependency>, factory: F) -> Self
     where
         F: Fn(Vec<Option<Instance>>) -> Fut + Send + Sync + 'static,

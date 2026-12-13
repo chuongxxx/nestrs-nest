@@ -1,4 +1,4 @@
-//! Native signal subscriptions; automatic hooks own the wait, caller owns process exit.
+//! Native signal subscriptions. Automatic hooks terminate after teardown.
 pub use nest_common::contracts::shutdown_signal::ShutdownSignal;
 use std::{future::Future, pin::Pin};
 pub fn defaultShutdownSignals() -> Vec<ShutdownSignal> {
@@ -226,4 +226,43 @@ impl AutomaticShutdownHooks {
             state.outcome.send_replace(Some(Ok(())));
         }
     }
+}
+
+/// Automatic hooks run only for a subscribed OS signal, never on manual close.
+pub(crate) fn terminate_after_shutdown(signal: &str, result: Result<(), String>) -> ! {
+    if let Err(error) = result {
+        eprintln!("Error during shutdown: {error}");
+        std::process::exit(1);
+    }
+    #[cfg(unix)]
+    restore_and_raise(signal);
+    // Node on Windows exits with code 1 for kill(pid, SIGINT). SIGBREAK
+    // follows the error exit path. Never broadcast to other console processes.
+    #[cfg(windows)]
+    if matches!(signal, "SIGINT" | "SIGBREAK") {
+        std::process::exit(1);
+    }
+    std::process::exit(0)
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn restore_and_raise(signal: &str) {
+    let number = match signal {
+        "SIGINT" => libc::SIGINT,
+        "SIGTERM" => libc::SIGTERM,
+        "SIGHUP" => libc::SIGHUP,
+        "SIGQUIT" => libc::SIGQUIT,
+        "SIGUSR1" => libc::SIGUSR1,
+        "SIGUSR2" => libc::SIGUSR2,
+        _ => return,
+    };
+    // SAFETY: only known catchable signals and the system default disposition
+    // are used. Teardown has settled and this process is about to terminate.
+    unsafe {
+        if libc::signal(number, libc::SIG_DFL) != libc::SIG_ERR {
+            libc::raise(number);
+        }
+    }
+    std::process::exit(128 + number);
 }

@@ -76,6 +76,7 @@ pub struct ModulesContainer {
     pub(crate) graph_state: Arc<Mutex<super::container::GraphWriteState>>,
     modules: RwLock<OrderedModules>,
     applicationId: String,
+    pub(super) internal_core: Arc<RwLock<Option<Arc<Module>>>>,
     rpcTargetRegistry: RpcTargetRegistry,
 }
 impl Default for ModulesContainer {
@@ -89,6 +90,7 @@ impl ModulesContainer {
             graph_state: Arc::new(Mutex::new(Default::default())),
             modules: RwLock::new(OrderedModules::default()),
             applicationId: UuidFactory::random_id(),
+            internal_core: Default::default(),
             rpcTargetRegistry: RpcTargetRegistry::default(),
         }
     }
@@ -96,6 +98,10 @@ impl ModulesContainer {
     /// Managed registry and Module structural edits share this admission gate.
     pub fn tryGraphRead(&self) -> Result<super::container::GraphReadGuard, String> {
         super::container::GraphReadGuard::acquire(&self.graph_state)
+    }
+    /// Named registry property, independent of the ordered module entries.
+    pub fn internalCoreModule(&self) -> Option<Arc<Module>> {
+        self.internal_core.read().unwrap().clone()
     }
     pub fn applicationId(&self) -> &str {
         &self.applicationId

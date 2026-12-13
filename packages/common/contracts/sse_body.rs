@@ -21,15 +21,15 @@ fn toDataString(data: &HttpValue) -> Result<String, String> {
 fn toCommentString(comment: &str) -> String {
     serializeSseLines(comment, ": ")
 }
-fn formatMessage(message: &MessageEvent) -> Result<String, String> {
+fn formatMessage(message: &MessageEvent, generated_id: Option<&str>) -> Result<String, String> {
     fn sanitize(v: &str) -> String {
-        v.replace(['\r', '\n', '\0'], "")
+        v.replace(['\r', '\n'], "")
     }
     let mut out = String::new();
     if let Some(v) = message.r#type.as_ref().filter(|v| !v.is_empty()) {
         out.push_str(&format!("event: {}\n", sanitize(v)))
     }
-    if let Some(v) = &message.id {
+    if let Some(v) = message.id.as_deref().or(generated_id) {
         out.push_str(&format!("id: {}\n", sanitize(v)))
     }
     if let Some(v) = message.retry {
@@ -63,15 +63,14 @@ impl SseStream {
         Self::default()
     }
     pub fn writeMessage(&mut self, message: &MessageEvent) -> Result<String, String> {
-        let mut message = message.clone();
-        if message.id.is_none() && !isCommentOnly(&message) {
+        let generated = if message.id.is_none() && !isCommentOnly(message) {
             self.lastEventId = self
                 .lastEventId
                 .checked_add(1)
                 .ok_or("SSE event id exhausted")?;
-            message.id = Some(self.lastEventId.to_string())
-        }
-        formatMessage(&message)
+            Some(self.lastEventId.to_string())
+        } else { None };
+        formatMessage(message, generated.as_deref())
     }
 }
 pub type EventFuture<'a> = std::pin::Pin<
@@ -88,23 +87,45 @@ pub trait EventSource: Send {
 pub struct SseBody<S> {
     stream: SseStream,
     source: S,
+    writes: usize,
 }
 impl<S: EventSource> SseBody<S> {
     pub fn new(source: S) -> Self {
         Self {
             stream: SseStream::new(),
             source,
+            writes: 0,
         }
     }
 }
 impl<S: EventSource> BodySource for SseBody<S> {
     fn next(&mut self) -> ChunkFuture<'_> {
         Box::pin(async {
-            self.source
-                .next()
-                .await?
-                .map(|event| self.stream.writeMessage(&event).map(HttpValue::String))
-                .transpose()
+            use std::task::Poll;
+            const MAX_WRITES_PER_TURN: usize = 1024;
+            // Keep a hot producer from monopolizing its executor. Waiting on
+            // the source already yields, so restart the budget on Pending.
+            // Yield before dequeuing so cancelling this read never loses an event.
+            if self.writes >= MAX_WRITES_PER_TURN {
+                self.writes = 0;
+                let mut yielded = false;
+                std::future::poll_fn(|cx| {
+                    if yielded { return Poll::Ready(()); }
+                    yielded = true;
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }).await;
+            }
+            let mut next = self.source.next();
+            let writes = &mut self.writes;
+            let event = std::future::poll_fn(|cx| {
+                let result = next.as_mut().poll(cx);
+                if result.is_pending() { *writes = 0; }
+                result
+            }).await?;
+            let Some(event) = event else { return Ok(None) };
+            *writes += 1;
+            self.stream.writeMessage(&event).map(HttpValue::String).map(Some)
         })
     }
     fn cancel(&mut self) {
@@ -156,7 +177,7 @@ impl SseSender {
         ))
     }
     pub async fn send(&self, event: MessageEvent) -> Result<(), String> {
-        let bytes = formatMessage(&event)?
+        let bytes = formatMessage(&event, None)?
             .len()
             .checked_add(32)
             .ok_or("SSE event size overflow")?;
@@ -202,11 +223,14 @@ pub const DEFAULT_MAX_PENDING_DATA_LENGTH: usize = 4 * 1024 * 1024;
 #[doc(hidden)]
 pub const PENDING_OVERFLOW: &str = "SSE producer exceeded pending data limit";
 
-fn pendingDataLength(event: &MessageEvent) -> Result<usize, String> {
+fn getLength(value: &str) -> usize {
+    value.encode_utf16().count()
+}
+fn getDataLength(event: &MessageEvent) -> Result<usize, String> {
     let data = match &event.data {
         None | Some(HttpValue::Null) => 0,
-        Some(HttpValue::String(value)) => value.encode_utf16().count(),
-        Some(value) => json(value)?.encode_utf16().count(),
+        Some(HttpValue::String(value)) => getLength(value),
+        Some(value) => getLength(&json(value)?),
     };
     let mut length = data;
     for field in [&event.comment, &event.r#type, &event.id]
@@ -214,7 +238,7 @@ fn pendingDataLength(event: &MessageEvent) -> Result<usize, String> {
         .flatten()
     {
         length = length
-            .checked_add(field.encode_utf16().count())
+            .checked_add(getLength(field))
             .ok_or("SSE pending data length overflow")?;
     }
     Ok(length.max(16))
@@ -257,6 +281,7 @@ impl Drop for SsePushSender {
         let mut state = self.queue.state.lock().unwrap();
         state.senders -= 1;
         if state.senders == 0 {
+            drop(state);
             self.queue.wake.notify_one();
         }
     }
@@ -266,6 +291,9 @@ pub struct SsePushReceiver {
     in_flight: Option<usize>,
 }
 impl SsePushSender {
+    pub fn defaultChannel() -> (Self, SsePushReceiver) {
+        Self::channel(DEFAULT_MAX_PENDING_DATA_LENGTH)
+    }
     /// A zero limit explicitly opts out of the pending-data budget, as in NestJS.
     /// Prefer a finite limit for production. The Sse route option overrides
     /// the initial budget when the receiver is installed in a response.
@@ -294,7 +322,7 @@ impl SsePushSender {
         )
     }
     pub fn send(&self, event: MessageEvent) -> Result<(), String> {
-        let length = pendingDataLength(&event)?;
+        let length = getDataLength(&event)?;
         let mut state = self.queue.state.lock().unwrap();
         if state.overflow {
             return Err(PENDING_OVERFLOW.into());
@@ -315,8 +343,9 @@ impl SsePushSender {
             state.events.clear();
             state.pending = 0;
             state.count = 0;
-            self.queue.abort.send_replace(true);
-            self.queue.wake.notify_one();
+            let limit = state.limit;
+            drop(state);
+            self.queue.overflow(limit);
             return Err(PENDING_OVERFLOW.into());
         }
         let count = state
@@ -326,6 +355,7 @@ impl SsePushSender {
         state.events.push_back(PushEvent { event, length });
         state.pending = pending;
         state.count = count;
+        drop(state);
         self.queue.wake.notify_one();
         Ok(())
     }
@@ -335,6 +365,16 @@ impl SsePushSender {
     pub fn isClosed(&self) -> bool {
         let state = self.queue.state.lock().unwrap();
         state.closed || state.overflow
+    }
+}
+impl PushQueue {
+    fn overflow(&self, limit: usize) {
+        // Both wakeups and user loggers can synchronously re-enter the queue.
+        self.abort.send_replace(true);
+        self.wake.notify_one();
+        crate::Logger::new("RouterResponseController").warn(format!(
+            "SSE client disconnected after exceeding maxPendingDataLength ({limit})."
+        ));
     }
 }
 impl SsePushReceiver {
@@ -395,8 +435,8 @@ impl EventSource for SsePushReceiver {
             state.events.clear();
             state.pending = 0;
             state.count = 0;
-            self.queue.abort.send_replace(true);
-            self.queue.wake.notify_one();
+            drop(state);
+            self.queue.overflow(limit);
         }
     }
 }

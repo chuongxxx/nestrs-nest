@@ -3,9 +3,9 @@ use super::runtime_exception::RuntimeException;
 pub struct UnknownExportException(pub RuntimeException);
 impl UnknownExportException {
     pub fn new(token: &str, moduleName: &str) -> Self {
-        Self(RuntimeException::new(format!(
-            "Nest cannot export a provider/module that is not a part of the currently processed module ({moduleName}). Please verify whether the exported {token} is available in this particular context.\n\nPossible Solutions:\n- Is {token} part of the relevant providers/imports within {moduleName}?\n\nFor more common dependency resolution issues, see: https://docs.nestjs.com/faq/common-errors\n"
-        )))
+        Self(RuntimeException::new(
+            crate::errors::messages::UNKNOWN_EXPORT_MESSAGE(token, moduleName),
+        ))
     }
 }
 impl std::fmt::Display for UnknownExportException {

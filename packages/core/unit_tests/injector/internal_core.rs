@@ -30,8 +30,8 @@ use std::{
 fn internal_core_factory_exports_live_container_services_and_weak_handles() {
     let container = Arc::new(NestContainer::default());
     let weak = Arc::downgrade(&container);
-    let ModuleDefinition::Static(metadata) = InternalCoreModuleFactory::create(&container) else {
-        panic!("native static reserved core module")
+    let ModuleDefinition::Dynamic(metadata) = InternalCoreModuleFactory::create(&container) else {
+        panic!("expected dynamic internal module")
     };
     assert!(metadata.global);
     assert_eq!(
@@ -55,8 +55,12 @@ fn internal_core_factory_exports_live_container_services_and_weak_handles() {
             .find(|p| p.registration.token == token)
             .unwrap();
         match &provider.registration.provider {
-            Provider::Value(value) => value.clone(),
-            _ => panic!("expected native live value"),
+            Provider::Value(value) if token == InjectionToken::of::<Reflector>() => value.clone(),
+            Provider::Factory { inject } => {
+                assert!(inject.is_empty());
+                block_on((provider.constructor.as_ref().unwrap().factory)(vec![])).unwrap()
+            }
+            _ => panic!("expected internal factory"),
         }
     };
     let host = value(InjectionToken::of::<HttpAdapterHost>())
@@ -95,7 +99,7 @@ fn internal_core_factory_exports_live_container_services_and_weak_handles() {
 #[test]
 fn internal_core_register_exports_extra_and_preserves_builtin_alias_and_scopes() {
     let extra = NativeProvider::value(InjectionToken::named("extra"), "extra", Arc::new(42u32));
-    let ModuleDefinition::Static(m) = InternalCoreModule::register(vec![extra]) else {
+    let ModuleDefinition::Dynamic(m) = InternalCoreModule::register(vec![extra]) else {
         unreachable!()
     };
     assert!(m.global);

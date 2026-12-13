@@ -1215,13 +1215,13 @@ mod global_enhancer_tests {
     fn invalid_global_guards_fail_bootstrap_instead_of_running_without_auth() {
         let result = block_on(NestFactory::create(
             &InvalidRoot::definition(),
-            Default::default(),
+            NestFactoryOptions::embedded(),
             Arc::new(MemoryHttpAdapter),
         ));
         assert!(result.err().unwrap().contains("canActivate"));
         let result = block_on(NestFactory::create(
             &InvalidScopeRoot::definition(),
-            Default::default(),
+            NestFactoryOptions::embedded(),
             Arc::new(MemoryHttpAdapter),
         ));
         assert!(result.err().unwrap().contains("request-scoped provider"));
@@ -1422,7 +1422,7 @@ mod forward_ref_tests {
         use nest_core::injector::instance_wrapper::ContextId;
         let app = block_on(NestFactory::createApplicationContext(
             &ScopeModule::definition(),
-            Default::default(),
+            NestFactoryOptions::embedded(),
         ))
         .unwrap();
         assert!(app.get(&InjectionToken::of::<ScopedOwner>(), None).is_err());
@@ -1782,6 +1782,7 @@ fn convention_hooks_work_with_explicit_hooks_and_module_ref_create() {
         .downcast::<TemporaryRequest>()
         .unwrap();
     assert!(Arc::ptr_eq(&temporary.0, &hooks));
+    app.useSingleShutdown().unwrap();
     std::thread::scope(|s| {
         for _ in 0..8 {
             s.spawn(|| {

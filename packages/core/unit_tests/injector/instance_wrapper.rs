@@ -298,7 +298,7 @@ fn replaced_dependency_unlinks_only_when_last_reference_disappears() {
     assert!(owner.isDependencyTreeStatic());
     owner.removeCtorMetadata(0);
     assert_eq!(new.getDependents().len(), 1);
-    owner.removePropertiesMetadata("dep");
+    owner.removePropertiesMetadata("dep", None);
     assert!(new.getDependents().is_empty());
 }
 
@@ -1619,4 +1619,42 @@ fn retired_dependency_destructor_can_reenter_metadata_registration() {
         owner.getCtorMetadata()[1].as_ref().unwrap().name,
         "reentered"
     );
+}
+
+#[test]
+fn transient_hosts_follow_registration_order_after_removal() {
+    let w = wrapper("ordered", Scope::TRANSIENT, None);
+    for ctx in [STATIC_CONTEXT.clone(), ContextId::new()] {
+        let mut hosts = Vec::new();
+        for name in ["z","a","c","b"] {
+            let host = w.getInstanceByInquirerId(&ctx,name);
+            host.lock().unwrap().isConstructorCalled = true;
+            hosts.push(host);
+        }
+        w.removeInstanceByContextId(&ctx,Some("a"));
+        let live = w.getExistingInstancesByContextId(&ctx);
+        let expected = [&hosts[0],&hosts[2],&hosts[3]];
+        let actual = if ctx == *STATIC_CONTEXT {
+            assert_eq!(live.len(),4);
+            assert!(Arc::ptr_eq(&live[0],&w.getInstanceByContextId(&ctx,None)));
+            w.getStaticTransientInstances()
+        } else { live };
+        assert_eq!(actual.len(),3);
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert!(Arc::ptr_eq(actual, expected));
+        }
+    }
+}
+
+#[test]
+fn missing_static_read_is_resolved_empty_and_retry_allocates_once() {
+    let w = wrapper("removed", Scope::DEFAULT, None);
+    w.removeInstanceByContextId(&STATIC_CONTEXT, None);
+    let missing = w.getInstanceByContextId(&STATIC_CONTEXT, None);
+    let value = missing.lock().unwrap();
+    assert!(value.isResolved && !value.isPending && value.instance.is_none());
+    assert!(w.getExistingInstancesByContextId(&STATIC_CONTEXT).is_empty());
+    let retry = w.host_for_load(&STATIC_CONTEXT, None);
+    assert!(!retry.lock().unwrap().isResolved);
+    assert!(Arc::ptr_eq(&retry, &w.getInstanceByContextId(&STATIC_CONTEXT, None)));
 }

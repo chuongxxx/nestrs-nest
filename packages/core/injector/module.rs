@@ -77,7 +77,7 @@ pub struct ProviderRegistration {
 impl ProviderRegistration {
     pub fn class<T: 'static>(name: impl Into<String>, scope: Scope, durable: Option<bool>) -> Self {
         Self {
-            token: InjectionToken::of::<T>(),
+            token: InjectionToken::reflected::<T>(),
             name: name.into(),
             provider: Provider::Class {
                 metatype: Metatype::Class {
@@ -372,6 +372,8 @@ pub struct Module {
     injectables: RwLock<Collection>,
     controllers: RwLock<Collection>,
     middlewares: RwLock<Collection>,
+    // Keep the module lookup live without retaining callbacks that capture their ModuleRef.
+    middlewareView: RwLock<Weak<crate::middleware::container::MiddlewareCollection>>,
     entryProviderKeys: RwLock<Vec<InjectionToken>>,
     exports: RwLock<Vec<InjectionToken>>,
     controllerIds: RwLock<HashMap<InjectionToken, String>>,
@@ -510,6 +512,7 @@ impl Module {
             injectables: RwLock::new(Collection::default()),
             controllers: RwLock::new(Collection::default()),
             middlewares: RwLock::new(Collection::default()),
+            middlewareView: RwLock::new(Weak::new()),
             entryProviderKeys: RwLock::new(Vec::new()),
             exports: RwLock::new(Vec::new()),
             controllerIds: RwLock::new(HashMap::new()),
@@ -568,8 +571,25 @@ impl Module {
     pub fn controllers(&self) -> WrapperCollection {
         self.controllers.read().unwrap().entries.clone()
     }
-    pub fn middlewares(&self) -> WrapperCollection {
+    pub(crate) fn bindMiddlewareView(&self, view: &Arc<crate::middleware::container::MiddlewareCollection>) {
+        *self.middlewareView.write().unwrap() = Arc::downgrade(view);
+    }
+    pub(crate) fn clearMiddlewareView(&self, view: &Arc<crate::middleware::container::MiddlewareCollection>) {
+        let mut current = self.middlewareView.write().unwrap();
+        if current.as_ptr() == Arc::as_ptr(view) {
+            *current = Weak::new();
+        }
+    }
+    pub(crate) fn localMiddlewares(&self) -> WrapperCollection {
         self.middlewares.read().unwrap().entries.clone()
+    }
+    pub fn middlewares(&self) -> WrapperCollection {
+        let view = self.middlewareView.read().unwrap().upgrade();
+        let Some(view) = view else { return self.localMiddlewares() };
+        let mut entries: crate::middleware::container::MiddlewareCollection =
+            self.localMiddlewares().into_iter().collect();
+        entries.extend(view.iter().map(|(key, wrapper)| (key.clone(), wrapper.clone())));
+        entries.into_iter().collect()
     }
     pub fn imports(&self) -> Vec<Arc<Module>> {
         self.imports
@@ -835,7 +855,9 @@ impl Module {
     ) -> Arc<InstanceWrapper> {
         let _edit = self.require_edit();
         let wrapper = if self.isCustomProvider(&provider) {
-            self.registerCustomProvider(&provider, HostCollection::Injectables, subtype)
+            // Custom descriptors are registered directly. Only class injectables
+            // acquire an implicit enhancer edge from the host.
+            return self.registerCustomProvider(&provider, HostCollection::Injectables, subtype);
         } else {
             let candidate = self.make_wrapper(&provider);
             candidate.set_enhancer_subtype(subtype);
@@ -1077,7 +1099,7 @@ impl Module {
         self.injectables.read().unwrap().by_id(id)
     }
     pub fn getMiddlewareById(&self, id: &str) -> Option<Arc<InstanceWrapper>> {
-        self.middlewares.read().unwrap().by_id(id)
+        self.middlewares().into_iter().find(|(_, wrapper)| wrapper.id() == id).map(|(_, wrapper)| wrapper)
     }
     pub fn getNonAliasProviders(&self) -> WrapperCollection {
         self.providers()
@@ -1089,7 +1111,11 @@ impl Module {
         provider.entry
     }
     fn generateUuid(name: &str) -> String {
-        UuidFactory::get(&format!("M__{name}"))
+        if name.is_empty() {
+            UuidFactory::random_id()
+        } else {
+            UuidFactory::get(&format!("M__{name}"))
+        }
     }
     fn isTransientProvider(&self, provider: &ProviderRegistration) -> bool {
         provider.scope == Scope::TRANSIENT
@@ -1126,5 +1152,18 @@ mod tests {
         drop(old);
         assert!(module.instance().is_err());
         assert!(!module.isInstantiated());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn transient_provider_classifier_excludes_request_and_default() {
+    let module = Module::new::<()>("Example");
+    for scope in [Scope::REQUEST, Scope::DEFAULT, Scope::TRANSIENT] {
+        let provider = ProviderRegistration::class::<()>("Example", scope, None);
+        assert_eq!(
+            module.isTransientProvider(&provider),
+            scope == Scope::TRANSIENT
+        );
     }
 }

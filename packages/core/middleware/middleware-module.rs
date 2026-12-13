@@ -12,8 +12,10 @@ use std::sync::{
     atomic::{AtomicU8, Ordering},
 };
 pub(crate) struct MiddlewareSnapshot {
+    pub(crate) served:
+        Option<Arc<[crate::router::interfaces::resolved_route_interface::ResolvedRoute]>>,
     global: Vec<Middleware>,
-    configured: Vec<super::builder::MiddlewareConfiguration>,
+    configured: Arc<[super::builder::MiddlewareConfiguration]>,
 }
 #[derive(Default)]
 pub struct MiddlewareModule {
@@ -21,6 +23,38 @@ pub struct MiddlewareModule {
     global: std::sync::RwLock<Vec<Middleware>>,
 }
 impl MiddlewareModule {
+    pub fn forContainer(container: &Arc<crate::injector::container::NestContainer>) -> Self {
+        Self {
+            container: MiddlewareContainer::new(container),
+            ..Default::default()
+        }
+    }
+    pub(crate) fn warnAboutFilterClasses<T: 'static>(
+        container: &crate::injector::container::NestContainer,
+        classes: Vec<String>,
+    ) {
+        if classes.is_empty()
+            || !container
+                .warnedMiddlewareFilters
+                .lock()
+                .unwrap()
+                .insert(std::any::TypeId::of::<T>())
+        {
+            return;
+        }
+        let names = classes
+            .iter()
+            .map(|name| format!("\"{name}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let middleware = std::any::type_name::<T>()
+            .rsplit("::")
+            .next()
+            .unwrap_or_default();
+        container.logger().warn(format!(
+            "The exception filter classes {names} bound to the \"{middleware}\" middleware with @UseFilters() are not applied to it: a middleware only applies filter instances, such as @UseFilters(new {}()). Pass instances, or register the filters globally.",classes[0]
+        ));
+    }
     pub fn new() -> Self {
         Self::default()
     }
@@ -54,100 +88,224 @@ impl MiddlewareModule {
     }
     /// Build complete generated configuration before publishing anything. Stable order:
     /// global modules first, then distance, then original module registration order.
+    fn ensureSyncHooks(
+        &self,
+        container: &crate::injector::container::NestContainer,
+    ) -> Result<(), String> {
+        let _guard = container.tryGraphRead()?;
+        if container.getModules().entries().iter().any(|(key, _)| {
+            container
+                .metadata(key)
+                .is_some_and(|m| m.asyncMiddlewareConfigurer.is_some())
+        }) {
+            return Err("async configure hook requires loadMiddlewareConfigurationAsync".into());
+        }
+        Ok(())
+    }
     pub fn loadMiddlewareConfiguration(
         &self,
         container: &Arc<crate::injector::container::NestContainer>,
     ) -> Result<super::container::ModuleConfigurations, String> {
-        self.loadMiddlewareConfigurationForRoutes(container, &[])
+        self.ensureSyncHooks(container)?;
+        use futures_util::FutureExt;
+        self.loadFromContainer(container, false)
+            .now_or_never()
+            .ok_or("pending configure hook requires loadMiddlewareConfigurationAsync")?
+    }
+    pub async fn loadMiddlewareConfigurationAsync(
+        &self,
+        container: &Arc<crate::injector::container::NestContainer>,
+    ) -> Result<super::container::ModuleConfigurations, String> {
+        self.loadFromContainer(container, true).await
+    }
+    async fn loadFromContainer(
+        &self,
+        container: &Arc<crate::injector::container::NestContainer>,
+        initialize: bool,
+    ) -> Result<super::container::ModuleConfigurations, String> {
+        let adapter = container
+            .getHttpAdapterRef()
+            .and_then(|value| {
+                value
+                    .downcast_ref::<Arc<dyn crate::adapters::AbstractHttpAdapter>>()
+                    .cloned()
+            })
+            .unwrap_or_else(|| Arc::new(crate::adapters::MemoryHttpAdapter));
+        let routes = crate::router::routes_resolver::RoutesResolver::new(
+            container.applicationConfig(),
+            adapter.clone(),
+        )
+        .resolveModuleRoutes(container)?;
+        self.loadMiddlewareConfigurationForMatching(
+            container,
+            &routes,
+            adapter.getRouteMatchingOptions(),
+            adapter.getSecurityRouteMatchingOptions(),
+            initialize,
+        )
+        .await
+        .map(|(configs, _)| configs)
     }
     pub fn loadMiddlewareConfigurationForRoutes(
         &self,
         container: &Arc<crate::injector::container::NestContainer>,
         routes: &[crate::router::interfaces::resolved_route_interface::ResolvedRoute],
     ) -> Result<super::container::ModuleConfigurations, String> {
+        self.ensureSyncHooks(container)?;
+        use futures_util::FutureExt;
         self.loadMiddlewareConfigurationForMatching(
             container,
             routes,
-            true,
+            Default::default(),
             crate::adapters::HttpSecurityRouteMatchingOptions {
                 ignoreTrailingSlash: true,
                 maxParamLength: None,
             },
+            false,
         )
+        .now_or_never()
+        .ok_or("pending configure hook requires async initialization")?
+        .map(|(configs, _)| configs)
     }
-    pub(crate) fn loadMiddlewareConfigurationForMatching(
+    pub(crate) async fn loadMiddlewareConfigurationForMatching(
         &self,
         container: &Arc<crate::injector::container::NestContainer>,
         routes: &[crate::router::interfaces::resolved_route_interface::ResolvedRoute],
-        caseSensitive: bool,
+        matching: crate::adapters::HttpRouteMatchingOptions,
         pathOptions: crate::adapters::HttpSecurityRouteMatchingOptions,
-    ) -> Result<super::container::ModuleConfigurations, String> {
+        initialize: bool,
+    ) -> Result<
+        (
+            super::container::ModuleConfigurations,
+            std::collections::HashMap<String, usize>,
+        ),
+        String,
+    > {
         let _graph = container.tryGraphRead()?;
-        if container.contextOptions().preview {
-            return Ok(vec![]);
-        }
+        let preview = container.contextOptions().preview;
+        // Configure in discovery order. Only the final registration is sorted.
+        // Build the controller index once, lazily, even for many modules.
+        let template = std::sync::OnceLock::new();
         let mut modules = container.getModules().entries();
-        modules.sort_by_key(|(_, module)| {
-            (
-                !module.isGlobal(),
-                if module.isGlobal() {
-                    0
-                } else {
-                    module.distance()
-                },
-            )
+        let mut configs = std::collections::HashMap::new();
+        let template = &template;
+        let injector = crate::injector::injector::Injector::new(container.clone());
+        let resolver = MiddlewareResolver::new(&self.container, &injector);
+        let resolver = &resolver;
+        let tasks = modules.iter().map(|(key, module)| async move {
+            let loaded=self.loadConfiguration(container, key, module, || {
+                template
+                    .get_or_init(|| {
+                        super::builder::MiddlewareBuilder::forApplicationWithRoutes(
+                            container.applicationConfig(),
+                            routes,
+                        )
+                        .withDeclaredControllers(container)
+                        .withHttpAdapter(container.getHttpAdapterRef().and_then(|value| {
+                            value
+                                .downcast_ref::<Arc<dyn crate::adapters::AbstractHttpAdapter>>()
+                                .cloned()
+                        }))
+                        .withCaseSensitivity(matching.caseSensitive)
+                    })
+                    .forModule()
+            }).await;
+            let loaded = match loaded {
+                Err(error) if preview => {
+                    container.logger().warn(format!(
+                        "Warning! Middleware configuration for {} unavailable in preview mode: {error}",
+                        module.name()
+                    ));
+                    return Ok::<_,String>(None);
+                }
+                other => other?,
+            };
+            if initialize && let Some(config)=&loaded {
+                resolver.prepareModule(key,module,config).await?;
+            }
+            Ok(loaded)
         });
-        let mut result = Vec::new();
-        for (key, module) in modules {
-            if let Some(mut config) =
-                self.loadConfiguration(container, &key, &module, routes, caseSensitive)?
-            {
+        // Results keep discovery order. An error cancels any unfinished hooks.
+        let results = futures_util::future::try_join_all(tasks).await?;
+        for ((key, _), loaded) in modules.iter().zip(results) {
+            if let Some(mut config) = loaded {
                 for entry in &mut config {
                     entry.forRoutes = std::mem::take(&mut entry.forRoutes)
                         .into_iter()
-                        .map(|r| r.withPathOptions(pathOptions))
+                        .map(|r| r.withMatchingOptions(matching).withPathOptions(pathOptions))
                         .collect();
                     entry.exclude = std::mem::take(&mut entry.exclude)
                         .into_iter()
-                        .map(|r| r.withPathOptions(pathOptions))
+                        .map(|r| r.withMatchingOptions(matching).withPathOptions(pathOptions))
                         .collect();
                 }
+                configs.insert(key.clone(), config);
+            }
+        }
+        modules.sort_by_key(|(_, module)| {
+            if module.isGlobal() {
+                (false, 0)
+            } else {
+                (true, module.distance())
+            }
+        });
+        let mut order = std::collections::HashMap::new();
+        let mut result = Vec::new();
+        for (i, (key, _)) in modules.into_iter().enumerate() {
+            order.insert(key.clone(), i);
+            if let Some(config) = configs.remove(&key) {
                 result.push((key, config.into()));
             }
         }
-        Ok(result)
+        Ok((result, order))
     }
-    fn loadConfiguration(
+    async fn loadConfiguration(
         &self,
         container: &Arc<crate::injector::container::NestContainer>,
         key: &str,
         module: &Arc<crate::injector::module::Module>,
-        routes: &[crate::router::interfaces::resolved_route_interface::ResolvedRoute],
-        caseSensitive: bool,
+        builder: impl FnOnce() -> super::builder::MiddlewareBuilder,
     ) -> Result<Option<Vec<super::builder::MiddlewareConfiguration>>, String> {
         let Some(metadata) = container.metadata(key) else {
             return Ok(None);
         };
-        let Some(configure) = metadata.middlewareConfigurer else {
+        if metadata.middlewareConfigurer.is_none() && metadata.asyncMiddlewareConfigurer.is_none() {
             return Ok(None);
-        };
+        }
         let instance = module
             .instance()
             .map_err(|e| e.to_string())?
             .ok_or("middleware module instance not initialized")?;
-        let mut builder = super::builder::MiddlewareBuilder::forApplicationWithRoutes(
-            container.applicationConfig(),
-            routes,
-        )
-        .withCaseSensitivity(caseSensitive);
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            configure(
-                instance,
-                &mut builder,
-                crate::injector::module_ref::ModuleRef::new(container, module),
-            )
-        }))
-        .map_err(|_| format!("middleware configure callback panicked in module {key}"))??;
+        let mut builder = builder();
+        builder.module = Some(crate::injector::module_ref::ModuleRef::new(
+            container, module,
+        ));
+        use futures_util::FutureExt;
+        let module_ref = crate::injector::module_ref::ModuleRef::new(container, module);
+        let configured = std::panic::AssertUnwindSafe(async {
+            match (
+                metadata.asyncMiddlewareConfigurer,
+                metadata.middlewareConfigurer,
+            ) {
+                (Some(configure), _) => configure(instance, &mut builder, module_ref).await,
+                (_, Some(configure)) => configure(instance, &mut builder, module_ref),
+                _ => Ok(()),
+            }
+        })
+        .catch_unwind()
+        .await
+        .map_err(|_| format!("middleware configure callback panicked in module {key}"))
+        .and_then(|r| r);
+        if let Err(error) = configured {
+            if !container.contextOptions().preview {
+                return Err(error);
+            }
+            // Nest keeps successfully declared entries in the preview graph.
+            container.logger().warn(format!(
+                "Warning! Middleware configuration for {} incomplete in preview mode: {error}",
+                module.name()
+            ));
+        }
         Ok(Some(builder.build()))
     }
     pub fn registerMiddleware(
@@ -155,7 +313,7 @@ impl MiddlewareModule {
         moduleKey: &str,
         config: Vec<super::builder::MiddlewareConfiguration>,
     ) {
-        self.container.addConfig(config, moduleKey)
+        self.container.insertConfig(config, moduleKey)
     }
     pub async fn registerRouteMiddleware(
         &self,
@@ -179,8 +337,9 @@ impl MiddlewareModule {
     }
     pub(crate) fn snapshot(&self) -> MiddlewareSnapshot {
         MiddlewareSnapshot {
+            served: None,
             global: self.global.read().unwrap().clone(),
-            configured: self.container.getConfigs(),
+            configured: self.container.snapshot(),
         }
     }
     pub(crate) async fn executeSnapshot(
@@ -194,11 +353,12 @@ impl MiddlewareModule {
     ) -> Result<(), HttpError> {
         let mut middleware = snapshot.global;
         let configured = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            MiddlewareResolver.resolveInstancesInContext(
+            MiddlewareResolver.resolveForRoutes(
                 &snapshot.configured,
                 &req,
                 context,
                 versioning,
+                snapshot.served.as_deref().unwrap_or_default(),
             )
         }))
         .map_err(|_| HttpError::Unknown("middleware resolution panicked".into()))?
@@ -208,6 +368,87 @@ impl MiddlewareModule {
         crate::helpers::rethrow::invoke_callback(|| chain())
             .await
             .map_err(HttpError::Unknown)?
+    }
+    pub(super) fn createProxy(
+        callback: Middleware,
+        handler: Arc<crate::exceptions::exceptions_handler::ExceptionsHandler>,
+    ) -> Middleware {
+        Arc::new(move |req, res, next| {
+            let (callback, handler) = (callback.clone(), handler.clone());
+            Box::pin(async move {
+                // A downstream failure belongs to its own layer. Only a failure
+                // produced by this middleware should enter its instance filters.
+                let downstream = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let failed = downstream.clone();
+                let forward: MiddlewareNext = Arc::new(move || {
+                    let next = next.clone();
+                    let failed = failed.clone();
+                    Box::pin(async move {
+                        let result = next().await;
+                        if result.is_err() {
+                            failed.store(true, Ordering::Release);
+                        }
+                        result
+                    })
+                });
+                let outcome = crate::helpers::rethrow::invoke_callback(|| {
+                    callback(req.clone(), res.clone(), forward)
+                })
+                .await
+                .unwrap_or_else(|e| Err(HttpError::Unknown(e)));
+                match outcome {
+                    Err(error) if !downstream.load(Ordering::Acquire) => {
+                        if handler
+                            .invokeCustomFilters(error.clone(), req, res)
+                            .await
+                            .map_err(HttpError::Unknown)?
+                        {
+                            Ok(())
+                        } else {
+                            Err(error)
+                        }
+                    }
+                    other => other,
+                }
+            })
+        })
+    }
+    /// Bridge callbacks that return before invoking next (e.g. an I/O completion).
+    /// Keep the request lease until the callback forwards, fails, drops its
+    /// continuation, or the request is cancelled. No background runtime required.
+    pub fn callback<F>(callback: F) -> Middleware
+    where
+        F: Fn(Arc<HttpRequest>, ResponseRef, Box<dyn FnOnce(Result<(), HttpError>) + Send>)
+            + Send
+            + Sync
+            + 'static,
+    {
+        Arc::new(move |req, res, next| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let cancel = req.cancellation();
+            callback(
+                req,
+                res.clone(),
+                Box::new(move |value| {
+                    let _ = tx.send(value);
+                }),
+            );
+            Box::pin(async move {
+                if res.lock().unwrap().sent {
+                    return Ok(());
+                }
+                tokio::select! {
+                    biased;
+                    _=cancel.cancelled()=>Ok(()),
+                    outcome=rx=>match outcome {
+                        Ok(Ok(()))=>next().await,
+                        Ok(Err(err))=>Err(err),
+                        Err(_) if res.lock().unwrap().sent=>Ok(()),
+                        Err(_)=>Err(HttpError::Unknown("middleware dropped next without sending a response".into())),
+                    }
+                }
+            })
+        })
     }
     fn bindHandler(
         middleware: Arc<[Middleware]>,
@@ -272,7 +513,7 @@ impl MiddlewareModule {
                             tokio::select! {
                                 biased;
                                 _ = cancelled => Err(HttpError::Unknown("middleware continuation expired".into())),
-                                result = async move { next().await } => result,
+                                result = HttpRequest::scopeMount(None,async move { next().await }) => result,
                             }
                         })
                     });

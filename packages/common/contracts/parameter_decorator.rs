@@ -119,3 +119,27 @@ pub trait ParameterTarget {
         parameterEnhancers: &[ParameterMetadataEnhancer],
     );
 }
+
+impl ParameterTarget for super::parameter_metadata::ParamsMetadata {
+    fn attachCustomParam(
+        &mut self,
+        index: usize,
+        factory: &CustomParamFactory,
+        enhancers: &[ParameterMetadataEnhancer],
+    ) {
+        let parameter = self.entry(index).or_insert_with(|| ParamMetadata {
+            index,
+            kind: RouteParamtypes::Custom,
+            data: None,
+            metatype: None,
+            pipes: Vec::new(),
+            schema: None,
+            factory: None,
+        });
+        parameter.kind = RouteParamtypes::Custom;
+        parameter.factory = Some(factory.clone());
+        for enhance in enhancers {
+            enhance(parameter);
+        }
+    }
+}

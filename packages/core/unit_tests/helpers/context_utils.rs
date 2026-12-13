@@ -13,6 +13,7 @@ fn param(index: usize, kind: RouteParamtypes) -> ParamProperties {
         kind,
         data: None,
         metatype: None,
+        schema: None,
         pipes: vec![],
     }
 }
@@ -103,4 +104,120 @@ fn validates_custom_factory_and_passthrough_metadata() {
         Arc::new(|_, _| Box::pin(async { Ok(Arc::new(HttpValue::Null) as Instance) })),
     );
     assert!(RouterExecutionContext::validateMetadata(&metadata).is_ok());
+}
+
+#[test]
+fn typed_context_hooks_preserve_order_and_prefer_bound_instance() {
+    use crate::helpers::context_creator::ContextCreator;
+    struct Creator;
+    impl ContextCreator<u8> for Creator {
+        fn reflectMethodMetadata<'a>(&self, method: &'a [u8]) -> &'a [u8] {
+            &method[1..]
+        }
+    }
+    assert_eq!(Creator.createContext(&[1], &[2], &[3, 4]), [1, 2, 4]);
+    assert_eq!(Creator.pickEnhancer(Some(1), Some(2)), Some(1));
+    assert_eq!(Creator.pickEnhancer(None, Some(2)), Some(2));
+    assert_eq!(Creator.pickEnhancer(None, None), None);
+}
+
+#[test]
+fn callback_metadata_and_interceptor_context_follow_the_method() {
+    use crate::services::Reflector;
+    use nest_common::contracts::metadata::{MetadataTarget, MetadataValue};
+    struct Endpoint;
+    let instance: Instance = Arc::new(Endpoint);
+    let class = TypeId::of::<Endpoint>();
+    let reflector = Reflector::new();
+    let mut target = MetadataTarget::class::<Endpoint>();
+    target.method = Some("create".into());
+    reflector.set("role", target, MetadataValue::Bool(false));
+    assert_eq!(
+        ContextUtils.reflectCallbackMetadata(&reflector, &instance, "create", "role"),
+        Some(MetadataValue::Bool(false))
+    );
+    assert_eq!(
+        ContextUtils.reflectCallbackMetadata(&reflector, &instance, "read", "role"),
+        None
+    );
+    let context = crate::interceptors::InterceptorsConsumer.createContext(
+        vec![Arc::new(42u32)],
+        Some(class),
+        Some("create".into()),
+    );
+    assert_eq!(context.getClass(), Some(class));
+    assert_eq!(context.getHandler(), Some("create"));
+    assert_eq!(context.getTypedArg::<u32>(0).as_deref(), Some(&42));
+}
+
+#[test]
+fn class_scope_distinguishes_absence_and_explicit_false() {
+    use crate::helpers::{
+        get_class_scope::{ScopeOptions, getClassScope},
+        is_durable::isDurable,
+    };
+    use nest_common::Scope;
+    assert_eq!(getClassScope(None), None);
+    assert_eq!(isDurable(None), None);
+    for durable in [None, Some(false), Some(true)] {
+        let opts = ScopeOptions {
+            scope: Some(Scope::REQUEST),
+            durable,
+        };
+        assert_eq!(getClassScope(Some(&opts)), Some(Scope::REQUEST));
+        assert_eq!(isDurable(Some(&opts)), durable);
+    }
+}
+
+#[test]
+fn external_filter_priority_replacement_and_unhandled_logging() {
+    use crate::exceptions::{
+        HttpError, external_exception_filter::ExternalExceptionFilter,
+        external_exception_filter_context::ExternalExceptionFilterContext,
+        external_exceptions_handler::ExternalFilterMetadata,
+    };
+    use nest_common::ExecutionContextHost;
+    let f = |code: u32| ExternalFilterMetadata {
+        statuses: vec![409],
+        func: Arc::new(move |_, _| Box::pin(async move { Ok(Some(Arc::new(code) as Instance)) })),
+    };
+    let mut handler = ExternalExceptionFilterContext.create(&[f(1)], &[f(2)], &[f(3)]);
+    let host = || ExecutionContextHost::new(vec![], None, None);
+    let conflict = || HttpError::new(409, "conflict");
+    assert_eq!(
+        *block_on(handler.next(conflict(), host()))
+            .unwrap()
+            .downcast::<u32>()
+            .unwrap(),
+        3
+    );
+    handler.setCustomFilters(vec![f(4)]);
+    assert_eq!(
+        *block_on(handler.next(conflict(), host()))
+            .unwrap()
+            .downcast::<u32>()
+            .unwrap(),
+        4
+    );
+    handler.setCustomFilters(vec![]);
+    assert!(
+        block_on(handler.invokeCustomFilters(conflict(), host()))
+            .unwrap()
+            .is_none()
+    );
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let copy = counter.clone();
+    let sink: nest_common::contracts::http_error::LogSink = Arc::new(move |text| {
+        if text.contains("external failure") {
+            copy.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    let error = HttpError::Unknown("external failure".into());
+    assert_eq!(
+        ExternalExceptionFilter
+            .catchWithLogger(error.clone(), Some(&sink))
+            .err(),
+        Some(error)
+    );
+    assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), 1);
 }

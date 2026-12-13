@@ -58,8 +58,18 @@ impl NextControl {
         })
     }
 }
-pub struct RouteParamsFactory;
+#[derive(Default)]
+pub struct RouteParamsFactory {
+    config: Option<Arc<crate::ApplicationConfig>>,
+}
+/// Preserve the original stateless expression for callers without an application.
+#[allow(non_upper_case_globals)]
+pub const RouteParamsFactory: RouteParamsFactory = RouteParamsFactory { config: None };
 impl RouteParamsFactory {
+    pub fn new(config: Option<Arc<crate::ApplicationConfig>>) -> Self {
+        Self { config }
+    }
+
     pub fn exchangeKeyForValue(
         &self,
         key: RouteParamtypes,
@@ -68,7 +78,11 @@ impl RouteParamsFactory {
         res: &ResponseRef,
         next: &NextCallback,
     ) -> Result<Instance, String> {
-        self.exchangeKeyForValueWithSigner(key, data, req, res, next, None)
+        let signer = self
+            .config
+            .as_ref()
+            .and_then(|config| config.getCookieSigner());
+        self.exchangeKeyForValueWithSigner(key, data, req, res, next, signer.as_deref())
     }
     pub fn exchangeKeyForValueWithSigner(
         &self,
@@ -92,10 +106,14 @@ impl RouteParamsFactory {
             Response => return Ok(res.clone()),
             Next => return Ok(Arc::new(next.clone())),
             SseSignal => return Ok(Arc::new(req.cancellation())),
-            Body => data.map_or_else(
-                || req.body.clone(),
-                |k| req.body.property(k).unwrap_or(HttpValue::Null),
-            ),
+            Body => match data {
+                None => req.body.clone(),
+                Some(key) => match getBodyProperty(req, key) {
+                    Some(BodyProperty::Value(value)) => value,
+                    Some(BodyProperty::CodeUnit(unit)) => return Ok(Arc::new(unit)),
+                    None => HttpValue::Null,
+                },
+            },
             RawBody => HttpValue::Bytes(req.rawBody.clone()),
             Param => pick(&req.params, data),
             Query => pick(&req.query, data),
@@ -122,46 +140,31 @@ impl RouteParamsFactory {
                 pick(&m, data.map(str::to_ascii_lowercase).as_deref())
             }
             Session => req.getSession().unwrap_or(HttpValue::Null),
-            File | Files => {
-                if let Some(name) = data {
-                    // A named extraction selects upload metadata by field name.
-                    let matches = match &req.files {
-                        Some(HttpValue::Array(files)) => files
-                            .iter()
-                            .filter(|file| {
-                                file.property("fieldname") == Some(HttpValue::String(name.into()))
-                            })
-                            .cloned()
-                            .collect::<Vec<_>>(),
-                        Some(HttpValue::Object(files)) => match files.get(name) {
-                            Some(HttpValue::Array(files)) => files.clone(),
-                            Some(file) => vec![file.clone()],
-                            None => vec![],
-                        },
-                        _ => req
-                            .file
-                            .iter()
-                            .filter(|file| {
-                                file.property("fieldname") == Some(HttpValue::String(name.into()))
-                            })
-                            .cloned()
-                            .collect(),
-                    };
-                    if key == File {
-                        if matches.len() == 1 {
-                            matches.into_iter().next().unwrap()
-                        } else {
-                            HttpValue::Null
-                        }
-                    } else {
-                        HttpValue::Array(matches)
-                    }
-                } else if key == File {
-                    req.file.clone().unwrap_or(HttpValue::Null)
-                } else {
-                    req.files.clone().unwrap_or(HttpValue::Null)
-                }
+            // FILE uses a request property, never a search through multipart fields.
+            // FILES always returns the complete transport-provided collection.
+            File => match data.unwrap_or("file") {
+                "file" => req.file.clone(),
+                "files" => req.files.clone(),
+                name => req
+                    .uploadProperties
+                    .get(name)
+                    .cloned()
+                    .or_else(|| match name {
+                        "body" => Some(req.body.clone()),
+                        "rawBody" => Some(HttpValue::Bytes(req.rawBody.clone())),
+                        "method" => Some(HttpValue::from(req.method.as_str())),
+                        "url" => Some(HttpValue::String(req.url())),
+                        "originalUrl" => Some(HttpValue::String(req.path.clone())),
+                        "ip" => req.ip.clone().map(HttpValue::String),
+                        "params" => Some(HttpValue::Object(req.params.clone())),
+                        "query" => Some(HttpValue::Object(req.query.clone())),
+                        "hosts" => Some(HttpValue::Object(req.hosts.clone())),
+                        "session" => req.getSession(),
+                        _ => None,
+                    }),
             }
+            .unwrap_or(HttpValue::Null),
+            Files => req.files.clone().unwrap_or(HttpValue::Null),
             Ip => req
                 .ip
                 .clone()
@@ -183,5 +186,34 @@ impl RouteParamsFactory {
             }
         };
         Ok(Arc::new(value))
+    }
+}
+
+/// Explicit properties supplied by a class-aware parser. Never consult them
+/// for buffers, arrays or primitives, including prototype-looking keys.
+pub struct BodyPrototype(pub BTreeMap<String, HttpValue>);
+#[derive(Debug, PartialEq)]
+pub enum BodyProperty {
+    Value(HttpValue),
+    /// One JavaScript string index can select half of a surrogate pair.
+    CodeUnit(u16),
+}
+pub fn getBodyProperty(req: &HttpRequest, key: &str) -> Option<BodyProperty> {
+    if let Some(value) = req.body.property(key) {
+        return Some(BodyProperty::Value(value));
+    }
+    match &req.body {
+        HttpValue::Object(_) => req
+            .extensions
+            .get::<BodyPrototype>()?
+            .0
+            .get(key)
+            .cloned()
+            .map(BodyProperty::Value),
+        HttpValue::String(s) => {
+            let index = key.parse::<usize>().ok().filter(|i| i.to_string() == key)?;
+            s.encode_utf16().nth(index).map(BodyProperty::CodeUnit)
+        }
+        _ => None,
     }
 }

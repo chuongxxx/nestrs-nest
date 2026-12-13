@@ -1,18 +1,16 @@
 use crate::services::{LOG_LEVELS, LogLevel};
 pub fn filterLogLevels(value: &str) -> Result<Vec<LogLevel>, String> {
     let value = value.replace(' ', "").to_ascii_lowercase();
-    if let Some(threshold) = value.strip_prefix(">=") {
-        let threshold: LogLevel = threshold.parse()?;
+    if let Some(rest) = value.strip_prefix('>') {
+        let threshold: LogLevel = rest
+            .strip_prefix('=')
+            .unwrap_or(rest)
+            .parse()
+            .map_err(|_| format!("parse error (unknown log level): {value}"))?;
+        let inclusive = rest.starts_with('=');
         return Ok(LOG_LEVELS
             .into_iter()
-            .filter(|level| *level >= threshold)
-            .collect());
-    }
-    if let Some(threshold) = value.strip_prefix('>') {
-        let threshold: LogLevel = threshold.parse()?;
-        return Ok(LOG_LEVELS
-            .into_iter()
-            .filter(|level| *level > threshold)
+            .filter(|level| *level > threshold || (inclusive && *level == threshold))
             .collect());
     }
     if value.contains(',') {

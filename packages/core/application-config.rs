@@ -3,6 +3,7 @@ pub use nest_common::contracts::application_options::*;
 use std::sync::{Arc, OnceLock, RwLock};
 #[derive(Clone)]
 pub struct ScopedApplicationEnhancer {
+    pub adapter: Option<crate::interfaces::module_definition_interface::EnhancerAdapter>,
     pub kind: crate::constants::EnhancerSubtype,
     pub providerKey: crate::injector::instance_wrapper::InjectionToken,
     pub module: crate::injector::module_ref::ModuleRef,
@@ -12,20 +13,102 @@ impl ScopedApplicationEnhancer {
         &self,
         context: &crate::injector::instance_wrapper::ContextId,
     ) -> Result<Instance, String> {
-        self.module
+        let instance = self.module
             .resolve(&self.providerKey, Some(context.clone()), Default::default())
             .await?
-            .one()
+            .one()?;
+        self.adapt(instance)
+    }
+    fn adapt(&self, instance: Instance) -> Result<Instance, String> {
+        match self.adapter {
+            Some(adapt) => adapt(instance),
+            None => Ok(instance),
+        }
     }
     pub(crate) fn getInitialized(
         &self,
         context: &crate::injector::instance_wrapper::ContextId,
     ) -> Result<Option<Instance>, String> {
         self.module
-            .getInitializedProvider(&self.providerKey, context)
+            .getInitializedProvider(&self.providerKey, context)?
+            .map(|instance| self.adapt(instance))
+            .transpose()
     }
 }
-type VersioningSnapshot = (VersioningOptions, Option<Vec<Option<String>>>);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedVersioningOptions {
+    pub strategy: VersioningType,
+    pub defaultVersion: Option<Vec<Option<String>>>,
+}
+impl IntoVersioningOptions for ResolvedVersioningOptions {
+    fn into_versioning_options(self) -> VersioningSnapshot {
+        (VersioningOptions { strategy: self.strategy, defaultVersion: vec![] }, self.defaultVersion)
+    }
+}
+pub type VersioningSnapshot = (VersioningOptions, Option<Vec<Option<String>>>);
+
+/// The default may be omitted, explicitly empty, or contain VERSION_NEUTRAL.
+pub trait IntoVersioningOptions {
+    fn into_versioning_options(self) -> VersioningSnapshot;
+}
+impl IntoVersioningOptions for VersioningOptions {
+    fn into_versioning_options(self) -> VersioningSnapshot {
+        let defaults = (!self.defaultVersion.is_empty())
+            .then(|| self.defaultVersion.iter().cloned().map(Some).collect());
+        (self, defaults)
+    }
+}
+impl IntoVersioningOptions for VersioningSnapshot {
+    fn into_versioning_options(self) -> VersioningSnapshot { self }
+}
+use crate::router::router_response_controller::ViewRenderer;
+use std::path::{Path, PathBuf};
+
+pub struct ViewDirectories(Vec<PathBuf>);
+macro_rules! single_view_directory {
+    ($($ty:ty),+) => {$(
+        impl From<$ty> for ViewDirectories {
+            fn from(path: $ty) -> Self { Self(vec![PathBuf::from(path)]) }
+        }
+    )+};
+}
+single_view_directory!(PathBuf, &Path, &PathBuf, String, &str, &String);
+impl<P: Into<PathBuf>> From<Vec<P>> for ViewDirectories {
+    fn from(paths: Vec<P>) -> Self { Self(paths.into_iter().map(Into::into).collect()) }
+}
+impl<P: Into<PathBuf>, const N: usize> From<[P; N]> for ViewDirectories {
+    fn from(paths: [P; N]) -> Self { Self(paths.into_iter().map(Into::into).collect()) }
+}
+pub enum ViewEngine {
+    Named(String),
+    Renderer(ViewRenderer),
+}
+impl From<String> for ViewEngine {
+    fn from(name: String) -> Self { Self::Named(name) }
+}
+impl From<&str> for ViewEngine {
+    fn from(name: &str) -> Self { Self::Named(name.to_owned()) }
+}
+impl From<ViewRenderer> for ViewEngine {
+    fn from(renderer: ViewRenderer) -> Self { Self::Renderer(renderer) }
+}
+impl<F, Fut> From<Arc<F>> for ViewEngine
+where
+    F: Fn(String, Instance) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<String, String>> + Send + 'static,
+{
+    fn from(renderer: Arc<F>) -> Self {
+        Self::Renderer(Arc::new(move |name, model| Box::pin(renderer(name, model))))
+    }
+}
+
+#[derive(Default)]
+struct Views {
+    locals: serde_json::Map<String, serde_json::Value>,
+    engines: std::collections::HashMap<String, ViewRenderer>,
+    selected: Option<ViewEngine>,
+    directories: Arc<[PathBuf]>,
+}
 
 #[derive(Default)]
 pub struct ApplicationConfig {
@@ -39,7 +122,7 @@ pub struct ApplicationConfig {
     globalInterceptors: RwLock<Vec<Instance>>,
     globalGuards: RwLock<Vec<Instance>>,
     globalPreRequestHooks: RwLock<Vec<Instance>>,
-    viewRenderer: RwLock<Option<crate::router::router_response_controller::ViewRenderer>>,
+    views: RwLock<Views>,
     // The native typed default is published with its strategy, so a neutral
     // version cannot be confused with missing configuration or an empty list.
     versioningOptions: RwLock<Option<VersioningSnapshot>>,
@@ -115,13 +198,119 @@ impl ApplicationConfig {
         &self,
         renderer: Option<crate::router::router_response_controller::ViewRenderer>,
     ) {
-        let old = std::mem::replace(&mut *self.viewRenderer.write().unwrap(), renderer);
+        let old = std::mem::replace(&mut self.views.write().unwrap().selected, renderer.map(ViewEngine::Renderer));
         drop(old);
+    }
+    pub fn registerViewEngine(&self, name: &str, renderer: ViewRenderer) -> Result<(), String> {
+        let name = name.trim_start_matches('.');
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
+            return Err("invalid view engine extension".into());
+        }
+        let old = self.views.write().unwrap().engines.insert(name.to_owned(), renderer);
+        drop(old);
+        Ok(())
+    }
+    pub fn setViewEngine(&self, engine: ViewEngine) -> Result<(), String> {
+        let mut views = self.views.write().unwrap();
+        let selected = match engine {
+            ViewEngine::Named(name) => {
+                let name = name.trim_start_matches('.');
+                if !views.engines.contains_key(name) {
+                    return Err(format!("view engine '{name}' is not registered"));
+                }
+                ViewEngine::Named(name.to_owned())
+            }
+            other => other,
+        };
+        let old = views.selected.replace(selected);
+        drop(views);
+        drop(old);
+        Ok(())
+    }
+    pub fn setBaseViewsDir(&self, directory: std::path::PathBuf) {
+        self.setViewDirectories(directory.into());
+    }
+    pub fn setViewDirectories(&self, directories: ViewDirectories) {
+        self.views.write().unwrap().directories = directories.0.into();
+    }
+    pub fn setLocal(&self, key: impl Into<String>, value: serde_json::Value) {
+        self.views.write().unwrap().locals.insert(key.into(), value);
     }
     pub fn getViewRenderer(
         &self,
     ) -> Option<crate::router::router_response_controller::ViewRenderer> {
-        self.viewRenderer.read().unwrap().clone()
+        let views = self.views.read().unwrap();
+        let (render, extension) = match views.selected.as_ref()? {
+            ViewEngine::Named(name) => (views.engines.get(name)?.clone(), Some(name.clone())),
+            ViewEngine::Renderer(render) => (render.clone(), None),
+        };
+        let locals = views.locals.clone();
+        let bases = views.directories.clone();
+        drop(views);
+        let render: ViewRenderer = if locals.is_empty() { render } else {
+            Arc::new(move |name, data| {
+                let mut model = locals.clone();
+                let fields = if let Some(value) = data.downcast_ref::<serde_json::Value>() {
+                    value.clone()
+                } else if let Some(value) = data.downcast_ref::<nest_common::HttpValue>() {
+                    match crate::helpers::json_value::to_json(value) {
+                        Ok(value) => value,
+                        Err(error) => return Box::pin(async move { Err(error) }),
+                    }
+                } else if data.is::<()>() { serde_json::Value::Null } else {
+                    return Box::pin(async { Err("view locals require an object model".into()) });
+                };
+                match fields {
+                    serde_json::Value::Object(fields) => model.extend(fields),
+                    serde_json::Value::Null => (),
+                    _ => return Box::pin(async { Err("view locals require an object model".into()) }),
+                }
+                render(name, Arc::new(serde_json::Value::Object(model)))
+            })
+        };
+        if bases.is_empty() && extension.is_none() { return Some(render); }
+        Some(Arc::new(move |name, data| {
+            use std::path::Component;
+            if Path::new(&name).components().any(|part| {
+                !matches!(part, Component::Normal(_) | Component::CurDir)
+            }) {
+                return Box::pin(async { Err("invalid relative view name".to_owned()) });
+            }
+            let mut template = PathBuf::from(name);
+            if let Some(ext) = &extension && template.extension().is_none() {
+                template.set_extension(ext);
+            }
+            let bases = bases.clone();
+            let render = render.clone();
+            Box::pin(async move {
+                let path = match bases.as_ref() {
+                    [] => template,
+                    [base] => base.join(template),
+                    _ => {
+                        // Preserve search precedence. A renderer failure is not
+                        // a missing file and must never trigger a second render.
+                        let mut selected = None;
+                        for base in bases.iter() {
+                            let path = base.join(&template);
+                            let metadata = if tokio::runtime::Handle::try_current().is_ok() {
+                                tokio::fs::metadata(&path).await
+                            } else {
+                                std::fs::metadata(&path)
+                            };
+                            match metadata {
+                                Ok(info) if info.is_file() => { selected = Some(path); break; }
+                                Ok(_) => continue,
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                                Err(e) => return Err(e.to_string()),
+                            }
+                        }
+                        selected.ok_or_else(|| format!("view '{}' not found", template.display()))?
+                    }
+                };
+                let path = path.into_os_string().into_string().map_err(|_| "view path is not UTF-8")?;
+                render(path, data).await
+            })
+        }))
     }
     pub fn registerPreRequestHook(&self, hooks: Vec<Instance>) {
         self.globalPreRequestHooks.write().unwrap().extend(hooks);
@@ -129,9 +318,8 @@ impl ApplicationConfig {
     pub fn getGlobalPreRequestHooks(&self) -> Vec<Instance> {
         self.globalPreRequestHooks.read().unwrap().clone()
     }
-    pub fn enableVersioning(&self, options: VersioningOptions) {
-        let defaults = (!options.defaultVersion.is_empty())
-            .then(|| options.defaultVersion.iter().cloned().map(Some).collect());
+    pub fn enableVersioning(&self, options: impl IntoVersioningOptions) {
+        let (options, defaults) = options.into_versioning_options();
         self.setVersioning(options, defaults);
     }
     /// Typed default versions: `None` within the list denotes VERSION_NEUTRAL.
@@ -142,7 +330,7 @@ impl ApplicationConfig {
         options: VersioningOptions,
         defaults: Vec<Option<String>>,
     ) {
-        self.setVersioning(options, Some(defaults));
+        self.enableVersioning((options, Some(defaults)));
     }
     fn setVersioning(
         &self,
@@ -158,7 +346,16 @@ impl ApplicationConfig {
         let old = (*self.versioningOptions.write().unwrap()).replace((options, defaults));
         drop(old);
     }
-    pub fn getVersioning(&self) -> Option<VersioningOptions> {
+    pub fn getVersioning(&self) -> Option<ResolvedVersioningOptions> {
+        self.versioningOptions.read().unwrap().as_ref().map(|(options, defaults)| {
+            ResolvedVersioningOptions {
+                strategy: options.strategy.clone(),
+                defaultVersion: defaults.clone(),
+            }
+        })
+    }
+    /// Concrete versions for route helpers that take defaults separately.
+    pub fn getVersioningOptions(&self) -> Option<VersioningOptions> {
         self.versioningOptions
             .read()
             .unwrap()
@@ -250,16 +447,15 @@ impl ApplicationConfig {
         self.use_global_filters_with_warning(values, |message| eprintln!("{message}"));
         Ok(())
     }
-    /// Unlike JavaScript's permissive registry, invalid native filters cannot
-    /// run and are skipped after emitting one diagnostic each.
+    /// Preserve the registry in declaration order, even for invalid entries.
     pub fn use_global_filters_with_warning(
         &self,
-        mut values: Vec<Instance>,
+        values: Vec<Instance>,
         mut warn: impl FnMut(&str),
     ) {
-        values.retain(|value| {
-            crate::helpers::assert_enhancer::warnOnInvalidFilter(value, None, &mut warn)
-        });
+        for value in &values {
+            crate::helpers::assert_enhancer::warnOnInvalidFilter(value, None, &mut warn);
+        }
         self.globalFilters.write().unwrap().extend(values);
     }
     pub fn getGlobalFilters(&self) -> Vec<Instance> {

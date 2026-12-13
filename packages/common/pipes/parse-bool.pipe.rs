@@ -13,13 +13,21 @@ impl ParseBoolPipe {
         Self { options }
     }
     pub fn transform(&self, value: &HttpValue) -> Result<HttpValue, HttpError> {
-        match value {
-            HttpValue::Bool(_) => Ok(value.clone()),
-            HttpValue::Null if self.options.optional => Ok(value.clone()),
-            HttpValue::String(text) if text == "true" => Ok(HttpValue::Bool(true)),
-            HttpValue::String(text) if text == "false" => Ok(HttpValue::Bool(false)),
-            _ => Err(self.options.error(MESSAGE)),
+        if self.options.optionalNull(value) {
+            Ok(value.clone())
+        } else if self.isTrue(value) {
+            Ok(HttpValue::Bool(true))
+        } else if self.isFalse(value) {
+            Ok(HttpValue::Bool(false))
+        } else {
+            Err(self.options.error(MESSAGE))
         }
+    }
+    pub fn isTrue(&self, value: &HttpValue) -> bool {
+        matches!(value, HttpValue::Bool(true)) || matches!(value, HttpValue::String(s) if s == "true")
+    }
+    pub fn isFalse(&self, value: &HttpValue) -> bool {
+        matches!(value, HttpValue::Bool(false)) || matches!(value, HttpValue::String(s) if s == "false")
     }
 }
 http_value_pipe!(ParseBoolPipe, MESSAGE);

@@ -37,9 +37,16 @@ impl ClassSerializerInterceptor {
         }
     }
     pub fn withType<T: DeserializeOwned + Serialize>(self, name: impl Into<String>) -> Self {
-        self.withProjection(name, |value, _| {
-            let value: T = serde_json::from_value(value).map_err(|error| error.to_string())?;
-            serde_json::to_value(value).map_err(|error| error.to_string())
+        self.withTransformer::<T>(name, crate::interfaces::SerdeTransformer)
+    }
+    pub fn withTransformer<T>(
+        self,
+        name: impl Into<String>,
+        transformer: impl crate::interfaces::TransformerPackage<T> + 'static,
+    ) -> Self {
+        self.withProjection(name, move |value, options| {
+            let value = transformer.plainToInstance(value, options)?;
+            transformer.classToPlain(&value, options)
         })
     }
     pub fn withProjection(
@@ -92,7 +99,15 @@ impl ClassSerializerInterceptor {
         value: &HttpValue,
         options: &ClassSerializerContextOptions,
     ) -> Result<HttpValue, String> {
-        if matches!(value, HttpValue::Null) {
+        if matches!(
+            value,
+            HttpValue::Null
+                | HttpValue::Bool(false)
+                | HttpValue::Integer(0)
+                | HttpValue::Unsigned(0)
+        ) || matches!(value, HttpValue::Number(n) if *n == 0.0 || n.is_nan())
+            || matches!(value, HttpValue::String(s) if s.is_empty())
+        {
             return Ok(value.clone());
         }
         let mut json = to_json(value)?;
@@ -103,22 +118,7 @@ impl ClassSerializerInterceptor {
                 .ok_or_else(|| format!("unknown serializer type {name}"))?;
             json = project(json, options)?;
         }
-        let mut pending = vec![&mut json];
-        while let Some(value) = pending.pop() {
-            match value {
-                Value::Object(fields) => {
-                    fields.retain(|key, _| {
-                        !options
-                            .excludePrefixes
-                            .iter()
-                            .any(|prefix| key.starts_with(prefix))
-                    });
-                    pending.extend(fields.values_mut());
-                }
-                Value::Array(values) => pending.extend(values.iter_mut()),
-                _ => {}
-            }
-        }
+        crate::interfaces::external::transformer_package::applyExclusions(&mut json, options);
         from_json(json)
     }
 }

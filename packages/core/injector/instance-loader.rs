@@ -11,7 +11,7 @@ use std::{
     pin::pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll, Wake, Waker},
     thread,
@@ -29,19 +29,19 @@ impl Wake for ThreadWake {
 #[derive(Default)]
 struct Cancellation {
     cancelled: AtomicBool,
-    workers: Mutex<Vec<thread::Thread>>,
+    coordinator: Mutex<Option<thread::Thread>>,
 }
 impl Cancellation {
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
-    fn register_worker(&self) {
-        self.workers.lock().unwrap().push(thread::current());
+    fn register_coordinator(&self) {
+        *self.coordinator.lock().unwrap() = Some(thread::current());
     }
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
-        for worker in self.workers.lock().unwrap().iter() {
-            worker.unpark();
+        if let Some(coordinator) = self.coordinator.lock().unwrap().take() {
+            coordinator.unpark();
         }
     }
 }
@@ -68,6 +68,20 @@ fn drive<F: Future>(future: F, cancellation: Option<&Cancellation>) -> Option<F:
 pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
     drive(future, None).unwrap()
 }
+// Shared only within one bootstrap. Capture the first rejection when the
+// worker completes, before waiting for siblings to release their resources.
+struct LoadBatch {
+    slots: Arc<tokio::sync::Semaphore>,
+    first_error: std::sync::OnceLock<String>,
+}
+impl LoadBatch {
+    fn record(&self, result: Result<(), String>) -> Result<(), String> {
+        if let Err(error) = &result {
+            self.first_error.get_or_init(|| error.clone());
+        }
+        result
+    }
+}
 #[derive(Clone)]
 pub struct InstanceLoader {
     container: Arc<NestContainer>,
@@ -78,11 +92,17 @@ pub struct InstanceLoader {
 }
 impl InstanceLoader {
     pub fn new(container: Arc<NestContainer>, injector: Injector, workers: usize) -> Self {
+        let owner = Arc::downgrade(&container);
         Self {
             container,
             injector,
             workers: workers.max(1),
-            logger: None,
+            logger: Some(Arc::new(move |name| {
+                use crate::helpers::messages::{MODULE_INIT_MESSAGE, shortClassName};
+                if let Some(container) = owner.upgrade() {
+                    container.logger().log(MODULE_INIT_MESSAGE(shortClassName(name)));
+                }
+            })),
             lazy_build: false,
         }
     }
@@ -269,13 +289,21 @@ impl InstanceLoader {
             .name("nest-core-init".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    loader.createInstancesOfProviders(&modules, &cancel)?;
-                    loader.createInstancesOfInjectables(&modules, &cancel)?;
-                    loader.createInstancesOfControllers(&modules, &cancel)?;
+                    cancel.register_coordinator();
                     if cancel.is_cancelled() {
                         return Err("instance loading cancelled".into());
                     }
-                    loader.log_modules(&modules)
+                    let jobs = modules.iter().map(|module| {
+                        module.providers().len() + module.injectables().len() + module.controllers().len()
+                    }).sum::<usize>();
+                    let runtime = tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(loader.workers.min(jobs.max(1)))
+                        .enable_all()
+                        .build()
+                        .map_err(|error| error.to_string())?;
+                    let _entered = runtime.enter();
+                    drive(loader.createInstancesOnRuntime(&modules), Some(&cancel))
+                        .unwrap_or_else(|| Err("instance loading cancelled".into()))
                 }))
                 .unwrap_or_else(|_| Err("provider initialization panicked".into()));
                 let waker = {
@@ -302,124 +330,69 @@ impl InstanceLoader {
         result
     }
     async fn createInstancesOnRuntime(&self, modules: &[Arc<Module>]) -> Result<(), String> {
-        for (collection, phase) in [
-            (
-                Module::providers as fn(&Module) -> WrapperCollection,
-                HostCollection::Providers,
-            ),
-            (
-                Module::injectables as fn(&Module) -> WrapperCollection,
-                HostCollection::Injectables,
-            ),
-            (
-                Module::controllers as fn(&Module) -> WrapperCollection,
-                HostCollection::Controllers,
-            ),
-        ] {
-            let mut jobs = modules
-                .iter()
-                .flat_map(|m| collection(m).into_iter().map(move |(_, w)| (m.clone(), w)))
-                .enumerate();
-            let mut running = tokio::task::JoinSet::new();
-            let mut errors = Vec::new();
-            loop {
-                while running.len() < self.workers {
-                    let Some((i, (module, wrapper))) = jobs.next() else {
-                        break;
-                    };
-                    let loader = self.clone();
-                    running
-                        .spawn(async move { (i, loader.load_job(&module, &wrapper, phase).await) });
-                }
-                let Some(result) = running.join_next().await else {
-                    break;
-                };
-                let (i, result) =
-                    result.map_err(|e| format!("provider initialization task failed: {e}"))?;
-                if let Err(error) = result {
-                    errors.push((i, error));
-                }
+        // Bound active jobs across the entire graph, but keep phase boundaries
+        // local to the module. Never hold a permit while waiting for a phase.
+        let batch = Arc::new(LoadBatch {
+            slots: Arc::new(tokio::sync::Semaphore::new(
+                self.workers.min(tokio::sync::Semaphore::MAX_PERMITS),
+            )),
+            first_error: Default::default(),
+        });
+        futures_util::future::join_all(modules.iter().map(|module| {
+            let batch = batch.clone();
+            async move {
+                let result = async {
+                    self.createInstancesOfProviders(module, &batch).await?;
+                    self.createInstancesOfInjectables(module, &batch).await?;
+                    self.createInstancesOfControllers(module, &batch).await?;
+                    self.log_modules(std::slice::from_ref(module))
+                }.await;
+                let _ = batch.record(result);
             }
-            Self::first_error(errors)?;
-        }
-        self.log_modules(modules)
+        })).await;
+        batch.first_error.get().cloned().map_or(Ok(()), Err)
     }
-    fn createInstancesOfProviders(
+
+    async fn createInstancesOfProviders(&self, module: &Arc<Module>, batch: &Arc<LoadBatch>) -> Result<(), String> {
+        self.run_phase(module, module.providers(), HostCollection::Providers, batch).await
+    }
+    async fn createInstancesOfInjectables(&self, module: &Arc<Module>, batch: &Arc<LoadBatch>) -> Result<(), String> {
+        self.run_phase(module, module.injectables(), HostCollection::Injectables, batch).await
+    }
+    async fn createInstancesOfControllers(&self, module: &Arc<Module>, batch: &Arc<LoadBatch>) -> Result<(), String> {
+        self.run_phase(module, module.controllers(), HostCollection::Controllers, batch).await
+    }
+
+    async fn run_phase(
         &self,
-        modules: &[Arc<Module>],
-        cancel: &Cancellation,
-    ) -> Result<(), String> {
-        self.run_phase(
-            modules,
-            Module::providers,
-            HostCollection::Providers,
-            cancel,
-        )
-    }
-    fn createInstancesOfInjectables(
-        &self,
-        modules: &[Arc<Module>],
-        cancel: &Cancellation,
-    ) -> Result<(), String> {
-        self.run_phase(
-            modules,
-            Module::injectables,
-            HostCollection::Injectables,
-            cancel,
-        )
-    }
-    fn createInstancesOfControllers(
-        &self,
-        modules: &[Arc<Module>],
-        cancel: &Cancellation,
-    ) -> Result<(), String> {
-        self.run_phase(
-            modules,
-            Module::controllers,
-            HostCollection::Controllers,
-            cancel,
-        )
-    }
-    fn first_error(mut errors: Vec<(usize, String)>) -> Result<(), String> {
-        errors.sort_by_key(|(i, _)| *i);
-        errors.into_iter().next().map_or(Ok(()), |(_, e)| Err(e))
-    }
-    fn run_phase(
-        &self,
-        modules: &[Arc<Module>],
-        collection: fn(&Module) -> WrapperCollection,
+        module: &Arc<Module>,
+        wrappers: WrapperCollection,
         phase: HostCollection,
-        cancel: &Cancellation,
+        batch: &Arc<LoadBatch>,
     ) -> Result<(), String> {
-        let jobs = modules
-            .iter()
-            .flat_map(|m| collection(m).into_iter().map(move |(_, w)| (m, w)))
-            .collect::<Vec<_>>();
-        let next = AtomicUsize::new(0);
-        let errors = Mutex::new(Vec::new());
-        thread::scope(|scope| {
-            for _ in 0..self.workers.min(jobs.len()) {
-                scope.spawn(|| {
-                    cancel.register_worker();
-                    while !cancel.is_cancelled() {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some((m, w)) = jobs.get(i) else {
-                            break;
-                        };
-                        match drive(self.load_job(m, w, phase), Some(cancel)) {
-                            Some(Ok(())) => {}
-                            Some(Err(error)) => errors.lock().unwrap().push((i, error)),
-                            None => break,
-                        }
-                    }
+        let mut running = tokio::task::JoinSet::new();
+        let mut jobs = wrappers.into_iter();
+        let mut first_error = None;
+        loop {
+            while running.len() < self.workers {
+                let Some((_, wrapper)) = jobs.next() else { break };
+                let permit = batch.slots.clone().acquire_owned().await
+                    .map_err(|_| "instance loader closed".to_owned())?;
+                let loader = self.clone();
+                let module = module.clone();
+                let batch = batch.clone();
+                running.spawn(async move {
+                    let _permit = permit;
+                    batch.record(loader.load_job(&module, &wrapper, phase).await)
                 });
             }
-        });
-        cancel.workers.lock().unwrap().clear();
-        if cancel.is_cancelled() {
-            return Err("instance loading cancelled".into());
+            let Some(result) = running.join_next().await else { break };
+            let result = result.map_err(|e| format!("provider initialization task failed: {e}"))?;
+            if let Err(error) = result {
+                first_error.get_or_insert(error);
+            }
         }
-        Self::first_error(errors.into_inner().unwrap())
+        first_error.map_or(Ok(()), Err)
     }
     fn isModuleWhitelisted(&self, name: &str) -> bool {
         name != "InternalCoreModule"

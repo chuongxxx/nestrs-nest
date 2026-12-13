@@ -3659,7 +3659,7 @@ dependencies = [
 
 [[package]]
 name = "nestrs-common"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3928,10 +3928,11 @@ dependencies = [
 
 [[package]]
 name = "nestrs-nest"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-compression",
  "bytes",
+ "encoding_rs",
  "flate2",
  "form_urlencoded",
  "futures-util",
@@ -3940,16 +3941,21 @@ dependencies = [
  "httpdate",
  "hyper",
  "hyper-util",
+ "indexmap 2.14.2",
+ "libc",
+ "mime",
  "mime_guess",
  "multer",
  "nestrs-common",
  "nestrs-nest-macros",
+ "regress",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
  "tokio-util",
  "unicode-ident",
+ "url",
 ]
 
 [[package]]
@@ -4000,7 +4006,7 @@ dependencies = [
 
 [[package]]
 name = "nestrs-nest-macros"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "heck 0.5.0",
  "proc-macro2",
@@ -4032,7 +4038,7 @@ dependencies = [
 
 [[package]]
 name = "nestrs-nest-microservices"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "amqprs",
  "async-nats",
@@ -4170,17 +4176,22 @@ dependencies = [
 
 [[package]]
 name = "nestrs-platform-hyper"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "ipnet",
  "nestrs-nest",
  "rcgen",
+ "serde_json",
  "tokio",
  "tokio-rustls",
 ]
 
 [[package]]
 name = "nestrs-platform-socket-io"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "futures-util",
@@ -4199,7 +4210,7 @@ dependencies = [
 
 [[package]]
 name = "nestrs-platform-ws"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "futures-util",
@@ -4326,10 +4337,12 @@ dependencies = [
 
 [[package]]
 name = "nestrs-testing"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
+ "nestrs-common",
  "nestrs-nest",
  "nestrs-platform-hyper",
+ "serde_json",
  "tokio",
 ]
 
@@ -4355,12 +4368,14 @@ dependencies = [
 
 [[package]]
 name = "nestrs-websockets"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "nestrs-common",
  "nestrs-nest",
+ "nestrs-nest-macros",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -5693,6 +5708,15 @@ name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+
+[[package]]
+name = "regress"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32eef8b209c3c1c15dbad02c1f30f9539f00dc7253e0cbcdaae442a50a09d7c1"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "rend"

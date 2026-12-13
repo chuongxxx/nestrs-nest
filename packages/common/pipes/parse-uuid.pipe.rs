@@ -59,20 +59,21 @@ impl ParseUUIDPipe {
         if self.options.optionalNull(value) {
             return Ok(value.clone());
         }
-        let HttpValue::String(text) = value else {
-            return Err(self
-                .options
-                .error("The value passed as UUID is not a string"));
-        };
-        if text.len() == 36
-            && uuid::Uuid::parse_str(text).is_ok_and(|uuid| self.version.matches(uuid))
-        {
+        if self.isUUID(value, self.version)? {
             return Ok(value.clone());
         }
         Err(self.options.error(format!(
             "Validation failed (uuid{} is expected)",
             self.version.label()
         )))
+    }
+    pub fn isUUID(&self, value: &HttpValue, version: UUIDVersion) -> Result<bool, HttpError> {
+        let HttpValue::String(text) = value else {
+            return Err(self
+                .options
+                .error("The value passed as UUID is not a string"));
+        };
+        Ok(text.len() == 36 && uuid::Uuid::parse_str(text).is_ok_and(|uuid| version.matches(uuid)))
     }
 }
 http_value_pipe!(ParseUUIDPipe, "The value passed as UUID is not a string");

@@ -21,7 +21,6 @@ pub struct ConfigurableModuleBuilderOptions {
     pub moduleName: Option<String>,
     pub alwaysTransient: bool,
 }
-#[derive(Clone)]
 pub struct ConfigurableModuleBuilder<T, E = (), M: ConfigurableModuleMetadata = ModuleMetadata> {
     module: M,
     options: ConfigurableModuleBuilderOptions,
@@ -31,6 +30,22 @@ pub struct ConfigurableModuleBuilder<T, E = (), M: ConfigurableModuleMetadata = 
     extras: E,
     transform: DefinitionTransform<M, E>,
     optionsType: PhantomData<fn(T)>,
+}
+// T describes the options accepted at registration. Branching a builder never
+// copies a T, so factories can also return non-Clone configuration values.
+impl<T, E: Clone, M: ConfigurableModuleMetadata> Clone for ConfigurableModuleBuilder<T, E, M> {
+    fn clone(&self) -> Self {
+        Self {
+            module: self.module.clone(),
+            options: self.options.clone(),
+            token: self.token.clone(),
+            method: self.method.clone(),
+            factoryMethod: self.factoryMethod.clone(),
+            extras: self.extras.clone(),
+            transform: self.transform.clone(),
+            optionsType: PhantomData,
+        }
+    }
 }
 impl<T> ConfigurableModuleBuilder<T> {
     pub fn new<M: ConfigurableModuleMetadata>(
@@ -62,6 +77,9 @@ impl<T> ConfigurableModuleBuilder<T> {
     }
 }
 impl<T, E, M: ConfigurableModuleMetadata> ConfigurableModuleBuilder<T, E, M> {
+    pub fn setExtrasOnly<A>(self, extras: A) -> ConfigurableModuleBuilder<T, A, M> {
+        self.setExtras(extras, |module, _| module)
+    }
     pub fn setExtras<A>(
         self,
         extras: A,
@@ -100,6 +118,7 @@ impl<T, E, M: ConfigurableModuleMetadata> ConfigurableModuleBuilder<T, E, M> {
                         self.options
                             .moduleName
                             .as_deref()
+                            .filter(|name| !name.is_empty())
                             .map(constructInjectionTokenString)
                             .unwrap_or_else(generateOptionsInjectionToken)
                     })
@@ -122,11 +141,11 @@ impl<T, E, M: ConfigurableModuleMetadata> ConfigurableModuleBuilder<T, E, M> {
 }
 fn constructInjectionTokenString(name: &str) -> InjectionToken {
     let mut token = String::new();
-    for (index, character) in name.trim().chars().enumerate() {
+    for (index, character) in name.trim_matches(crate::utils::shared::isJsWhitespace).chars().enumerate() {
         if index > 0 && character.is_ascii_uppercase() {
             token.push('_');
         }
-        token.push(character.to_ascii_uppercase());
+        token.extend(character.to_uppercase());
     }
     token.push_str("_MODULE_OPTIONS");
     InjectionToken::named(token)

@@ -41,6 +41,7 @@ pub struct WsAdapterOptions {
     pub path: String,
     pub allowedOrigins: Option<Vec<String>>,
     pub maxConnections: usize,
+    pub maxConcurrentMessages: usize,
     pub maxMessageBytes: usize,
     pub outboundQueue: usize,
     pub shutdownTimeout: Duration,
@@ -51,6 +52,7 @@ impl Default for WsAdapterOptions {
             path: "/ws".into(),
             allowedOrigins: None,
             maxConnections: 1024,
+            maxConcurrentMessages: 1000,
             maxMessageBytes: 1024 * 1024,
             outboundQueue: 32,
             shutdownTimeout: Duration::from_secs(5),
@@ -58,7 +60,24 @@ impl Default for WsAdapterOptions {
     }
 }
 
+pub type WsMessageParser = Arc<dyn Fn(&[u8]) -> Option<WsResponse> + Send + Sync>;
+type SharedParser = Arc<std::sync::RwLock<Option<WsMessageParser>>>;
+pub fn defaultMessageParser(frame: &[u8]) -> Option<WsResponse> {
+    serde_json::from_slice(frame).ok()
+}
+fn parse_frame(parser: &SharedParser, frame: &[u8]) -> Option<WsResponse> {
+    let custom = parser.read().unwrap().clone();
+    match custom {
+        None => defaultMessageParser(frame),
+        Some(parse) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parse(frame)))
+            .unwrap_or_else(|_| {
+                eprintln!("[WsAdapter] message parser panicked");
+                None
+            }),
+    }
+}
 struct State {
+    parser: SharedParser,
     accepting: bool,
     config: Weak<ApplicationConfig>,
     mount: Option<HttpServiceMount>,
@@ -68,6 +87,7 @@ struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            parser: Default::default(),
             accepting: false,
             config: Weak::new(),
             mount: None,
@@ -84,6 +104,11 @@ pub struct WsAdapter {
     ids: Arc<AtomicU64>,
 }
 impl WsAdapter {
+    pub fn setMessageParser(&self, parser: Option<WsMessageParser>) {
+        let current = self.state.lock().unwrap().parser.clone();
+        let previous = std::mem::replace(&mut *current.write().unwrap(), parser);
+        drop(previous);
+    }
     pub fn new(gateway: Arc<WebSocketsController>, options: WsAdapterOptions) -> Self {
         Self {
             gateway,
@@ -100,12 +125,18 @@ impl NativeWebSocketAdapter for WsAdapter {
     }
     fn register(
         &self,
-        _: NestApplicationContext,
+        app: NestApplicationContext,
         config: Arc<ApplicationConfig>,
         _: Arc<dyn AbstractHttpAdapter>,
     ) -> StreamFuture {
+        if let Err(err) = self.gateway.discover(&app) {
+            return Box::pin(async move { Err(err) });
+        }
         let mut state = self.state.lock().unwrap();
-        let result = if self.options.maxConnections == 0
+        let result = if self.gateway.getNamespaces().iter().any(|n| n != "/") {
+            Err("WsAdapter does not support namespaces. Use platform-socket.io for named namespaces.".into())
+        } else if self.options.maxConnections == 0
+            || self.options.maxConcurrentMessages == 0
             || self.options.maxMessageBytes == 0
             || self.options.outboundQueue == 0
         {
@@ -200,6 +231,7 @@ fn upgrade(
         return emptyResponse(StatusCode::SERVICE_UNAVAILABLE);
     }
     let upgraded = hyper::upgrade::on(&mut request);
+    let parser = state.parser.clone();
     let mut shutdown = state.shutdown.subscribe();
     state.connections.spawn(async move {
         if *shutdown.borrow() {
@@ -217,7 +249,16 @@ fn upgrade(
             WebSocketStream::from_raw_socket(TokioIo::new(socket), Role::Server, Some(config))
                 .await;
         let id = ids.fetch_add(1, Ordering::Relaxed).to_string();
-        serveSocket(websocket, gateway, id, options.outboundQueue, shutdown).await;
+        serveSocket(
+            websocket,
+            gateway,
+            id,
+            options.outboundQueue,
+            options.maxConcurrentMessages,
+            parser,
+            shutdown,
+        )
+        .await;
     });
     drop(state);
     response.map(|()| emptyBody())
@@ -228,6 +269,8 @@ async fn serveSocket(
     gateway: Arc<WebSocketsController>,
     id: String,
     capacity: usize,
+    concurrency: usize,
+    parser: SharedParser,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let (sender, mut receiver) = mpsc::channel::<Value>(capacity);
@@ -245,38 +288,53 @@ async fn serveSocket(
     });
     let (mut sink, mut source) = websocket.split();
     if !*shutdown.borrow() {
+        let mut jobs = JoinSet::new();
         let read = async {
-            let exceptions = BaseWsExceptionFilter::default();
             if gateway.handleConnection(client.clone()).await.is_err() {
                 return;
             }
-            while let Some(Ok(message)) = source.next().await {
+            loop {
+                while jobs.try_join_next().is_some() {}
+                if jobs.len() >= concurrency {
+                    jobs.join_next().await;
+                    continue;
+                }
+                let Some(Ok(message)) = source.next().await else {
+                    break;
+                };
                 let event = match message {
-                    Message::Text(text) => serde_json::from_str::<WsResponse>(&text),
-                    Message::Binary(bytes) => serde_json::from_slice::<WsResponse>(&bytes),
+                    Message::Text(text) => parse_frame(&parser, text.as_bytes()),
+                    Message::Binary(bytes) => parse_frame(&parser, &bytes),
                     Message::Close(_) => break,
                     _ => continue,
                 };
-                let Ok(event) = event else {
+                let Some(event) = event else {
                     continue;
                 };
-                let response = gateway
-                    .handleMessage(&event.event, event.data.clone(), client.clone())
-                    .await;
-                let value = match response {
-                    Ok(GatewayReply::None | GatewayReply::Value(Value::Null)) => continue,
-                    Ok(GatewayReply::Value(value)) => value,
-                    Ok(GatewayReply::Event(event)) => {
-                        serde_json::to_value(event).unwrap_or(Value::Null)
-                    }
-                    Err(error) => serde_json::to_value(
-                        exceptions.handleError(&error, Some((&event.event, &event.data))),
-                    )
-                    .unwrap_or(Value::Null),
-                };
-                if sender.send(value).await.is_err() {
-                    break;
+                if !gateway.hasHandler(client.namespace(), &event.event) {
+                    continue;
                 }
+                let (gateway, client, sender) = (gateway.clone(), client.clone(), sender.clone());
+                jobs.spawn(async move {
+                    let exceptions = BaseWsExceptionFilter::default();
+                    let response = gateway
+                        .handleMessage(&event.event, event.data.clone(), client.clone())
+                        .await;
+                    let value = match response {
+                        Ok(GatewayReply::None | GatewayReply::Value(Value::Null)) => return,
+                        Ok(GatewayReply::Value(value)) => value,
+                        Ok(GatewayReply::Event(event)) => {
+                            serde_json::to_value(event).unwrap_or(Value::Null)
+                        }
+                        Err(error) => {
+                            let _ = exceptions
+                                .catch(&client, &error, Some((&event.event, &event.data)))
+                                .await;
+                            return;
+                        }
+                    };
+                    let _ = sender.send(value).await;
+                });
             }
         };
         let write = async {
@@ -296,6 +354,7 @@ async fn serveSocket(
             _ = read => {},
             _ = write => {},
         }
+        jobs.shutdown().await;
     }
     // A disconnect hook can emit to another client, but cannot enqueue to its own closed socket.
     receiver.close();

@@ -22,9 +22,7 @@ impl ParseFilePipeBuilder {
         self
     }
     pub fn build(&mut self, mut options: ParseFileOptions) -> ParseFilePipe {
-        options
-            .validators
-            .splice(..0, std::mem::take(&mut self.validators));
+        options.validators = std::mem::take(&mut self.validators);
         ParseFilePipe::new(options)
     }
 }

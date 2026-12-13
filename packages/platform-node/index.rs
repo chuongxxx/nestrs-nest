@@ -3,31 +3,59 @@
 
 #[path = "adapters/index.rs"]
 pub mod adapters;
-pub use adapters::{HyperHttpAdapter, NodeAdapter};
+#[path = "body-parser/body-parser.rs"]
+pub mod body_parser;
+#[path = "multer/index.rs"]
+pub mod multer;
+pub use multer::*;
+#[path = "router/index.rs"]
+pub mod router;
+pub use router::NodeRouter;
+#[path = "interfaces/index.rs"]
+pub mod interfaces;
+pub use interfaces::*;
+#[path = "views/view-renderer.rs"]
+pub mod views;
+pub use adapters::node_request::{NodeResponse, NodeSendFileOptions};
+pub use adapters::{HyperHttpAdapter, NodeAdapter, NodeRequest};
+pub use bytes::Bytes;
+pub use http_body_util::BodyExt;
+pub use hyper::{Request, Response};
 pub use nest_core::{HttpBoundAddress, HttpListenTarget, HttpListenerInfo, HttpServerOptions};
 #[cfg(feature = "tls")]
 pub use tokio_rustls::rustls;
 
-use nest_core::{IEntryNestModule, NestApplication, NestFactory, NestFactoryOptions};
+use nest_core::{
+    NestApplication, NestFactory, NestFactoryOptions,
+    interfaces::module_definition_interface::IntoModuleDefinition,
+};
 use std::sync::Arc;
 
-pub async fn create(
-    module: &IEntryNestModule,
+pub async fn create<Kind>(
+    module: impl IntoModuleDefinition<Kind>,
     options: NestFactoryOptions,
 ) -> Result<NestApplication, String> {
-    NestFactory::create(module, options, Arc::new(HyperHttpAdapter)).await
+    NestFactory::create(module, options, Arc::new(NodeAdapter)).await
+}
+
+pub async fn createWithOptions<Kind>(
+    module: impl IntoModuleDefinition<Kind>,
+    options: NestFactoryOptions,
+    adapter: NodeAdapterOptions,
+) -> Result<NestApplication, String> {
+    NestFactory::create(module, options, Arc::new(NodeAdapter::new(adapter)?)).await
 }
 
 #[cfg(feature = "tls")]
-pub async fn createHttps(
-    module: &IEntryNestModule,
+pub async fn createHttps<Kind>(
+    module: impl IntoModuleDefinition<Kind>,
     options: NestFactoryOptions,
     config: Arc<rustls::ServerConfig>,
 ) -> Result<NestApplication, String> {
     use nest_core::adapters::http_server::NativeHttpStream;
     use tokio_rustls::TlsAcceptor;
 
-    let app = create(module, options).await?;
+    let app = NestFactory::create(module, options, Arc::new(NodeAdapter.withTls())).await?;
     let acceptor = TlsAcceptor::from(config);
     app.getApplicationContext()
         .applicationConfig()

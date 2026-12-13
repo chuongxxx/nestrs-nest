@@ -1,6 +1,6 @@
 use super::{ClientProxy, ResponseStream, client_proxy::ClientFuture};
 use crate::{
-    MqttOptions, PacketMetadata, ReadPacket, RpcException, WritePacket,
+    MqttOptions, PacketMetadata, ReadPacket, RpcException,
     interfaces::mqtt_options::{mqttError, publishProperties, ready, replyTopic, subscribe},
     transformPatternToRoute,
 };
@@ -171,7 +171,7 @@ async fn nextResponse(mut pending: Pending) -> Option<(Result<Value, RpcExceptio
         if message.payload.len() > pending.limit {
             continue;
         }
-        let Ok(packet) = serde_json::from_slice::<WritePacket>(&message.payload) else {
+        let Ok(packet) = crate::IncomingResponseDeserializer::fromBytes(&message.payload) else {
             continue;
         };
         if packet.id != pending.id {

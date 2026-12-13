@@ -60,11 +60,11 @@ pub fn serializeCookie(
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
     {
-        return Err("Invalid cookie name".into());
+        return Err(format!("Invalid cookie name: {}", serde_json::Value::from(name)));
     }
     let path = options.path.as_deref().unwrap_or("/");
     if path.bytes().any(|b| !(32..=126).contains(&b) || b == b';') {
-        return Err("Invalid cookie path".into());
+        return Err(format!("Invalid path for cookie \"{name}\""));
     }
     let mut header = format!("{name}={}; Path={path}", encodeURIComponent(value));
     if let Some(domain) = &options.domain {
@@ -76,18 +76,19 @@ pub fn serializeCookie(
                 || l.ends_with('-')
                 || !l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         }) {
-            return Err("Invalid cookie domain".into());
+            return Err(format!("Invalid domain for cookie \"{name}\""));
         }
         header.push_str(&format!("; Domain={domain}"));
     }
     if let Some(age) = options.maxAge {
         if !(-9007199254740991..=9007199254740991).contains(&age) {
-            return Err("Invalid maxAge".into());
+            return Err(format!("Invalid maxAge for cookie \"{name}\": expected an integer number of seconds"));
         }
         header.push_str(&format!("; Max-Age={age}"));
     }
     if let Some(date) = options.expires {
-        header.push_str(&format!("; Expires={}", utc_date(date)?));
+        let date = utc_date(date).map_err(|_| format!("Invalid expires date for cookie \"{name}\""))?;
+        header.push_str(&format!("; Expires={date}"));
     }
     if options.httpOnly {
         header.push_str("; HttpOnly");
@@ -97,7 +98,7 @@ pub fn serializeCookie(
     }
     if options.partitioned {
         if !options.secure {
-            return Err("Partitioned requires Secure".into());
+            return Err(format!("Invalid options for cookie \"{name}\": \"partitioned\" requires \"secure: true\""));
         }
         header.push_str("; Partitioned");
     }
@@ -106,7 +107,7 @@ pub fn serializeCookie(
             "low" => "Low",
             "medium" => "Medium",
             "high" => "High",
-            _ => return Err("Invalid priority".into()),
+            _ => return Err(format!("Invalid priority for cookie \"{name}\"")),
         };
         header.push_str(&format!("; Priority={value}"));
     }
@@ -115,8 +116,8 @@ pub fn serializeCookie(
             "strict" => "Strict",
             "lax" => "Lax",
             "none" if options.secure => "None",
-            "none" => return Err("SameSite None requires Secure".into()),
-            _ => return Err("Invalid SameSite".into()),
+            "none" => return Err(format!("Invalid options for cookie \"{name}\": \"sameSite: 'none'\" requires \"secure: true\"")),
+            _ => return Err(format!("Invalid sameSite for cookie \"{name}\"")),
         };
         header.push_str(&format!("; SameSite={value}"));
     }

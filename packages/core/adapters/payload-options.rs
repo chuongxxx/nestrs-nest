@@ -202,7 +202,7 @@ pub(crate) fn insert_field(
 }
 /// Parse bounded buffered payloads through the same chunk consumer as streaming
 /// HTTP. Only file storage selected for streaming avoids buffering a file.
-pub(crate) async fn parse_multipart(
+pub async fn parse_multipart(
     request: &mut HttpRequest,
     body: Vec<u8>,
     limits: &MultipartOptions,
@@ -248,6 +248,19 @@ where
             .filter(|v| !v.is_empty())
             .ok_or_else(|| HttpError::new(400, "Multipart field name missing"))?
             .to_owned();
+        if name.split(['[',']','.']).any(|part|part == "__proto__")
+            || name.contains("constructor[prototype]") || name.contains("constructor.prototype") {
+            return Err(HttpError::new(400, "Invalid field name"));
+        }
+        if name.matches('[').count() > 32 {
+            return Err(HttpError::new(400, "Field name nesting too deep"));
+        }
+        for index in name.split('[').skip(1).filter_map(|part|part.split_once(']').map(|(key,_)|key)) {
+            if !index.is_empty() && index.bytes().all(|b|b.is_ascii_digit())
+                && index.parse::<usize>().unwrap_or(usize::MAX)>1000 {
+                return Err(HttpError::new(400,"Field name array index too large"));
+            }
+        }
         let filename = field.file_name().map(str::to_owned);
         let mime = field
             .content_type()

@@ -1,7 +1,5 @@
 use super::Server;
-use crate::{
-    ReadPacket, RedisOptions, RpcContext, Transport, interfaces::redis_options::replyChannel,
-};
+use crate::{RedisOptions, RpcContext, Transport, interfaces::redis_options::replyChannel};
 use futures_util::StreamExt;
 use nest_core::{NativeTransport, NestApplicationContext, adapters::StreamFuture};
 use redis::{
@@ -113,15 +111,7 @@ async fn run(
                 let payload = message.get_payload_bytes();
                 if payload.len() > options.maxPayloadBytes { continue; }
                 let channel = message.get_channel_name();
-                let packet = match serde_json::from_slice::<ReadPacket>(payload) {
-                    Ok(packet) => packet,
-                    Err(_) => ReadPacket {
-                        pattern: channel.into(),
-                        data: serde_json::from_slice(payload).unwrap_or_else(|_| String::from_utf8_lossy(payload).into_owned().into()),
-                        id: None,
-                        metadata: Default::default(),
-                    },
-                };
+                let Ok(packet)=crate::IncomingRequestDeserializer::fromChannel(payload,channel) else{continue};
                 let reply = replyChannel(channel);
                 let context = RpcContext {
                     transport: Transport::REDIS, pattern: channel.into(),

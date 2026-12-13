@@ -7,8 +7,8 @@ pub use module_override_interface::*;
 #[path = "native-transport.interface.rs"]
 pub mod native_transport_interface;
 pub use native_transport_interface::{
-    ConnectedTransport, HybridApplicationOptions, NativeMicroservice, NativeTransport,
-    NativeWebSocketAdapter, TransportState,
+    ConnectedMicroservice, ConnectedTransport, HybridApplicationOptions, NativeMicroservice, NativeTransport,
+    NativeWebSocketAdapter, CommonWebSocketAdapter, TransportState,
 };
 
 #[path = "common-integration.rs"]

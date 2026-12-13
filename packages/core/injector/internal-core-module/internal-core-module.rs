@@ -35,6 +35,6 @@ impl InternalCoreModule {
             .iter()
             .map(|p| p.registration.token.clone())
             .collect();
-        ModuleDefinition::static_module(metadata)
+        ModuleDefinition::dynamic_module(metadata)
     }
 }

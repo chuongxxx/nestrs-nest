@@ -32,6 +32,7 @@ impl PipeOptions {
 
 pub(super) type TransformFuture = Pin<Box<dyn Future<Output = Result<Instance, HttpError>> + Send>>;
 pub(super) trait NativePipe: Send + Sync + 'static {
+    fn describe(&self, _callback: &crate::contracts::pipe::PipeTransform) {}
     fn run(self: Arc<Self>, value: Instance, metadata: PipeArgumentMetadata) -> TransformFuture;
 }
 pub(super) fn invoke<P: NativePipe>(
@@ -48,6 +49,9 @@ pub(super) fn invoke<P: NativePipe>(
 }
 
 pub(crate) fn asHttpValue(value: &Instance) -> Option<HttpValue> {
+    if let Some(form) = value.downcast_ref::<crate::utils::close_array_gaps::FormValue>() {
+        return Some(form.toHttpValue());
+    }
     if let Some(value) = value.downcast_ref::<HttpValue>() {
         return Some(value.clone());
     }
@@ -84,9 +88,13 @@ macro_rules! native_pipe {
         impl $pipe {
             pub fn pipe(self) -> crate::contracts::pipe::PipeTransform {
                 let pipe = std::sync::Arc::new(self);
-                std::sync::Arc::new(move |value, metadata| {
-                    $crate::pipes::native_pipe::invoke(pipe.clone(), value, metadata)
-                })
+                let bound = pipe.clone();
+                let callback: crate::contracts::pipe::PipeTransform =
+                    std::sync::Arc::new(move |value, metadata| {
+                        $crate::pipes::native_pipe::invoke(bound.clone(), value, metadata)
+                    });
+                $crate::pipes::native_pipe::NativePipe::describe(pipe.as_ref(), &callback);
+                callback
             }
         }
         impl crate::contracts::enhancers::PipeTransformClass for $pipe {

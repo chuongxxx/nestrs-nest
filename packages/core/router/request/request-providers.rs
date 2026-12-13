@@ -12,3 +12,8 @@ pub fn requestProvider() -> NativeProvider {
     registration.scope = Scope::REQUEST;
     NativeProvider::new(registration)
 }
+
+/// No payload is JS undefined, not a successfully resolved Rust instance.
+pub(crate) fn noop() -> Option<crate::injector::instance_wrapper::Instance> {
+    None
+}

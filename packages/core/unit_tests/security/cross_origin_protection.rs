@@ -136,8 +136,8 @@ fn versioned_route_exclusion_fails_closed_for_unrelated_and_ambiguous_paths() {
 }
 
 #[test]
-fn origin_cannot_have_multiple_terminal_dns_dots() {
-    assert!(normalizeTrustedOrigin("https://example.com..").is_err());
+fn configured_origin_preserves_multiple_terminal_dns_dots() {
+    assert_eq!(normalizeTrustedOrigin("https://example.com..").unwrap(), "https://example.com..");
 }
 
 #[test]
@@ -155,7 +155,7 @@ fn mixed_case_native_request_headers_cannot_bypass_csrf() {
 }
 
 #[test]
-fn trusted_origin_canonicalization_and_empty_browser_headers_fail_closed() {
+fn canonicalize_configuration_only_and_skip_empty_browser_headers() {
     let p = CrossOriginProtection::new(CsrfProtectionOptions {
         trustedOrigins: vec!["HTTPS://TRUSTED.TEST:443".into()],
         exclude: None,
@@ -164,15 +164,66 @@ fn trusted_origin_canonicalization_and_empty_browser_headers_fail_closed() {
     let mut req = HttpRequest::new("POST", "/");
     req.setHeader("Sec-Fetch-Site", "cross-site");
     req.setHeader("Origin", "https://Trusted.test:443");
+    assert!(p.check(&req).is_some());
+    req.setHeader("Origin", "https://trusted.test");
     assert!(p.check(&req).is_none());
     req.setHeader("Origin", "https://trusted.test:444");
     assert!(p.check(&req).is_some());
     req.headers.remove("sec-fetch-site");
     req.setHeader("Origin", "");
-    assert!(p.check(&req).is_some());
+    assert!(p.check(&req).is_none());
     req.headers.remove("origin");
     req.setHeader("Sec-Fetch-Site", "");
+    assert!(p.check(&req).is_none());
+    req.setHeader("Origin", "https://other.test");
     assert!(p.check(&req).is_some());
+    req.headers.remove("origin");
     req.headers.remove("sec-fetch-site");
     assert!(p.check(&req).is_none());
+}
+
+#[test]
+fn trusted_origins_use_browser_url_host_serialization() {
+    for (input, expected) in [
+        ("https://bücher.example:443", "https://xn--bcher-kva.example"),
+        ("https://[2001:0db8::1]:444", "https://[2001:db8::1]:444"),
+        ("http://127.1:80", "http://127.0.0.1"),
+        ("wss://EXAMPLE.org:443", "wss://example.org"),
+    ] {
+        assert_eq!(normalizeTrustedOrigin(input).unwrap(), expected);
+    }
+    let p = CrossOriginProtection::new(Default::default()).unwrap();
+    let mut req = HttpRequest::new("POST", "/");
+    req.setHeader("Origin", "https://example.org");
+    req.setHeader("Host", "example.org:0443");
+    assert!(p.check(&req).is_some());
+}
+
+#[test]
+fn exclude_predicate_accepts_only_literal_true() {
+    let request = HttpRequest::new("POST", "/");
+    for input in ["true", "false", "null", "1", "\"true\"", "{}", "[]"] {
+        let value: serde_json::Value = serde_json::from_str(input).unwrap();
+        let predicate = CrossOriginProtection::checkedExclude(move |_| value.clone());
+        for _ in 0..2 {
+            assert_eq!(predicate(&request), input == "true");
+        }
+    }
+}
+
+#[test]
+fn nest_origin_configuration_matches_reference_and_strict_mode_is_explicit() {
+    let samples: serde_json::Value =
+        serde_json::from_str(include_str!("reference-v12.6.3.json")).unwrap();
+    for pair in samples["nestOrigins"].as_array().unwrap() {
+        let input = pair[0].as_str().unwrap();
+        let expected = pair[1].as_str();
+        assert_eq!(normalizeTrustedOrigin(input).ok().as_deref(), expected, "{input}");
+        let options = || CsrfProtectionOptions {
+            trustedOrigins: vec![input.into()],
+            ..Default::default()
+        };
+        assert_eq!(CrossOriginProtection::new(options()).is_ok(), expected.is_some());
+        assert!(CrossOriginProtection::strict(options()).is_err());
+    }
 }

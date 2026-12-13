@@ -12,6 +12,33 @@ impl From<String> for PipeInvocationError {
     }
 }
 
+/// Preserve the eager path for ordinary arguments and await a deferred factory once.
+pub enum PipeInput {
+    Ready(Instance),
+    Deferred(PipeFuture),
+}
+impl From<Instance> for PipeInput {
+    fn from(value: Instance) -> Self {
+        Self::Ready(value)
+    }
+}
+impl<T: Send + Sync + 'static> From<std::sync::Arc<T>> for PipeInput {
+    fn from(value: std::sync::Arc<T>) -> Self {
+        Self::Ready(value)
+    }
+}
+impl From<PipeFuture> for PipeInput {
+    fn from(value: PipeFuture) -> Self {
+        Self::Deferred(value)
+    }
+}
+impl<F: Future<Output = Result<Instance, String>> + Send + 'static> From<std::pin::Pin<Box<F>>>
+    for PipeInput
+{
+    fn from(value: std::pin::Pin<Box<F>>) -> Self {
+        Self::Deferred(value)
+    }
+}
 #[derive(Default)]
 pub struct PipesConsumer {
     paramsTokenFactory: ParamsTokenFactory,
@@ -19,7 +46,7 @@ pub struct PipesConsumer {
 impl PipesConsumer {
     pub async fn apply(
         &self,
-        value: Instance,
+        value: impl Into<PipeInput>,
         metadata: ArgumentMetadata,
         pipes: &[PipeTransform],
     ) -> Result<Instance, String> {
@@ -40,10 +67,16 @@ impl PipesConsumer {
     }
     pub async fn applyPipes(
         &self,
-        mut value: Instance,
+        value: impl Into<PipeInput>,
         metadata: PipeArgumentMetadata,
         transforms: &[PipeTransform],
     ) -> Result<Instance, String> {
+        let mut value = match value.into() {
+            PipeInput::Ready(value) => value,
+            PipeInput::Deferred(future) => {
+                crate::helpers::rethrow::invoke_callback(|| future).await??
+            }
+        };
         for pipe in transforms {
             value = crate::helpers::rethrow::invoke_callback(|| pipe(value, metadata.clone()))
                 .await??;
@@ -60,11 +93,6 @@ impl PipesConsumer {
         metadata: ArgumentMetadata,
         pipes: &[PipeTransform],
     ) -> Result<Instance, String> {
-        self.apply(
-            crate::helpers::rethrow::invoke_callback(|| value).await??,
-            metadata,
-            pipes,
-        )
-        .await
+        self.apply(value, metadata, pipes).await
     }
 }

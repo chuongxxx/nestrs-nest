@@ -50,7 +50,7 @@ impl nest_common::contracts::parameter_decorator::ParameterTarget for HandlerMet
                 data: param.data.clone(),
                 metatype: param.metatype,
                 pipes: param.pipes.clone(),
-                schema: self.parameterSchemas.get(&index).cloned(),
+                schema: self.parameterSchemas.get(&index).cloned().or_else(||param.schema.clone()),
                 factory: Some(factory.clone()),
             };
             for enhancer in parameterEnhancers {
@@ -61,6 +61,7 @@ impl nest_common::contracts::parameter_decorator::ParameterTarget for HandlerMet
             param.data = shared.data;
             param.metatype = shared.metatype;
             param.pipes = shared.pipes;
+            param.schema = shared.schema.clone();
             match shared.schema {
                 Some(schema) => {
                     self.parameterSchemas.insert(index, schema);
@@ -80,6 +81,40 @@ impl nest_common::contracts::parameter_decorator::ParameterTarget for HandlerMet
 #[derive(Default)]
 pub struct ContextUtils;
 impl ContextUtils {
+    pub fn warnOnMissingParamtypes(metadata: &HandlerMetadata, controller: &str) {
+        use crate::router::router_execution_context::{HandlerCallback, RouterExecutionContext};
+        use nest_common::pipes::validation_pipe::ValidationPipe;
+        if metadata.params.iter().any(|param| param.metatype.is_some()) {
+            return;
+        }
+        let skipped = metadata.params.iter().any(|param| {
+            if param.kind == RouteParamtypes::Custom || !RouterExecutionContext::isPipeable(param.kind) {
+                return false;
+            }
+            let mut found = false;
+            for expected in metadata.pipes.iter().chain(&param.pipes)
+                .filter_map(ValidationPipe::expectedTypeConfigured)
+            {
+                if expected { return false; }
+                found = true;
+            }
+            found
+        });
+        if !skipped { return; }
+        type HandlerRef = std::sync::Weak<<HandlerCallback as std::ops::Deref>::Target>;
+        static WARNED: std::sync::Mutex<Vec<HandlerRef>> = std::sync::Mutex::new(Vec::new());
+        let key = Arc::downgrade(&metadata.handler);
+        {
+            let mut handlers = WARNED.lock().unwrap();
+            handlers.retain(|handler| handler.strong_count() != 0);
+            if handlers.iter().any(|handler| handler.ptr_eq(&key)) { return; }
+            handlers.push(key);
+        }
+        nest_common::Logger::new("ContextUtils").warn(format!(
+            "ValidationPipe cannot validate {}.{} without parameter metadata. Supply a parameter type or expectedType.",
+            controller, metadata.methodName
+        ));
+    }
     pub fn mapParamType(&self, key: &str) -> String {
         key.split(':').next().unwrap_or_default().to_owned()
     }
@@ -109,7 +144,7 @@ impl ContextUtils {
         )
     }
     pub fn reflectPassthrough(&self, metadata: &HandlerMetadata) -> bool {
-        metadata
+        metadata.responsePassthrough || metadata
             .params
             .iter()
             .any(|p| p.kind == RouteParamtypes::Response)
@@ -258,7 +293,7 @@ pub mod native_enhancers {
         interceptors::interceptors_consumer::NestInterceptor,
         pipes::pipes_consumer::PipeTransform,
         router::interfaces::exceptions_filter_interface::{
-            ExceptionFilterMetadata, ExceptionFilterSelector, SelectedExceptionFilter,
+            ExceptionFilterMetadata, SelectedExceptionFilter,
         },
     };
     use std::sync::Arc;
@@ -295,11 +330,8 @@ pub mod native_enhancers {
                     let host = host.clone();
                     let context = context.clone();
                     Box::pin(async move {
-                        module
-                            .resolveEnhancer(&InjectionToken::of::<T>(), &host, &context)
-                            .await?
-                            .downcast::<T>()
-                            .map_err(|_| "guard type mismatch".to_owned())?
+                        crate::guards::guards_context_creator::GuardsContextCreator
+                            .getGuardInstance::<T>(&module, &host, &context).await?
                             .canActivate(args)
                             .await
                     })
@@ -332,11 +364,8 @@ pub mod native_enhancers {
                     let host = host.clone();
                     let context = context.clone();
                     Box::pin(async move {
-                        module
-                            .resolveEnhancer(&InjectionToken::of::<T>(), &host, &context)
-                            .await?
-                            .downcast::<T>()
-                            .map_err(|_| "pipe type mismatch".to_owned())?
+                        crate::pipes::pipes_context_creator::PipesContextCreator
+                            .getPipeInstance::<T>(&module, &host, &context).await?
                             .transform(value, args)
                             .await
                     })
@@ -366,11 +395,8 @@ pub mod native_enhancers {
                     let host = host.clone();
                     let context = context.clone();
                     Box::pin(async move {
-                        module
-                            .resolveEnhancer(&InjectionToken::of::<T>(), &host, &context)
-                            .await?
-                            .downcast::<T>()
-                            .map_err(|_| "interceptor type mismatch".to_owned())?
+                        crate::interceptors::interceptors_context_creator::InterceptorsContextCreator
+                            .getInterceptorInstance::<T>(&module, &host, &context).await?
                             .intercept(args, next)
                             .await
                     })
@@ -393,21 +419,8 @@ pub mod native_enhancers {
         Binding::InitializedFilter(
             index,
             Arc::new(move |context| {
-                let Some(instance) =
-                    module.getInitializedEnhancer(&InjectionToken::of::<T>(), &host, context)?
-                else {
-                    return Ok(None);
-                };
-                let instance = instance
-                    .downcast::<T>()
-                    .map_err(|_| "filter type mismatch".to_owned())?;
-                Ok(Some(SelectedExceptionFilter {
-                    selector: ExceptionFilterSelector {
-                        statuses: T::statuses(),
-                        types: T::exceptionTypes(),
-                    },
-                    func: Arc::new(move |error, req, res| instance.clone().catch(error, req, res)),
-                }))
+                crate::exceptions::base_exception_filter_context::BaseExceptionFilterContext
+                    .getFilterInstance::<T>(&module, &host, context)
             }),
         )
     }

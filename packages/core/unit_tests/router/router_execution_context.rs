@@ -29,6 +29,7 @@ fn parameter(
         kind,
         data: key.map(str::to_owned),
         metatype: None,
+        schema: None,
         pipes,
     }
 }
@@ -276,4 +277,66 @@ fn metadata_reflection_and_duplicate_indices_validation() {
         parameter(0, P::Query, None, vec![]),
     ];
     assert!(RouterExecutionContext::validateMetadata(&meta).is_err());
+}
+
+#[tokio::test]
+async fn rejected_pipe_allows_other_parameter_to_finish_on_executor() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let done = Arc::new(tokio::sync::Notify::new());
+    let (g, d) = (gate.clone(), done.clone());
+    let later: PipeTransform = Arc::new(move |value, _| {
+        let (g, d) = (g.clone(), d.clone());
+        Box::pin(async move {
+            g.notified().await;
+            d.notify_one();
+            Ok(value)
+        })
+    });
+    let reject: PipeTransform = Arc::new(|_, _| Box::pin(async { Err("first".into()) }));
+    let mut meta = HandlerMetadata::new(
+        "handler",
+        Arc::new(|_, _, _, _| Box::pin(async { panic!("unexpected invocation") })),
+    );
+    meta.params = vec![
+        parameter(0, P::Query, None, vec![later]),
+        parameter(1, P::Body, None, vec![reject]),
+    ];
+    let result = RouterExecutionContext::new(Arc::new(MemoryHttpAdapter))
+        .create(
+            Arc::new(meta),
+            Arc::new(HttpRequest::new("POST", "/")),
+            RouterExecutionContext::emptyResponse(),
+            ContextId::new(),
+        )
+        .await;
+    assert!(result.is_err());
+    gate.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(3), done.notified())
+        .await
+        .unwrap();
+}
+
+#[test]
+fn metadata_keys_retain_requested_order_and_reject_missing_parameters() {
+    let mut meta = HandlerMetadata::new(
+        "handler",
+        Arc::new(|_, _, _, _| Box::pin(async { unreachable!() })),
+    );
+    meta.params = vec![
+        parameter(2, P::Body, None, vec![]),
+        parameter(0, P::Query, None, vec![]),
+    ];
+    let fields = RouterExecutionContext::exchangeKeysForValues(&[0, 2], &meta).unwrap();
+    assert_eq!(fields.iter().map(|p| p.index).collect::<Vec<_>>(), [0, 2]);
+    assert!(RouterExecutionContext::exchangeKeysForValues(&[1], &meta).is_err());
+    meta.sse = true;
+    meta.sseMaxPendingDataLength = Some(0);
+    assert_eq!(RouterExecutionContext::reflectSseOptions(&meta), Some(0));
+    let route =
+        crate::router::interfaces::resolved_route_interface::ResolvedRoute::new("GET", "/", meta)
+            .unwrap();
+    assert!(Arc::ptr_eq(
+        &route.handler,
+        &RouterExecutionContext::getMetadata(&route)
+    ));
 }

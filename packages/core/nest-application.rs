@@ -17,15 +17,45 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
+/// None means the optional package is absent. A broken installed module
+/// returns Err and prevents the application from reporting readiness.
+pub type OptionalModuleLoader<T> = Arc<dyn Fn() ->
+    futures_util::future::BoxFuture<'static, Result<Option<Arc<T>>, String>> + Send + Sync>;
+pub trait NativeMicroservicesModule: Send + Sync {
+    fn register(&self, context: NestApplicationContext, options: Arc<nest_common::NestApplicationOptions>)
+        -> crate::adapters::StreamFuture;
+    fn setupClients(&self, context: NestApplicationContext) -> crate::adapters::StreamFuture;
+    fn close(&self) -> crate::adapters::StreamFuture;
+}
+#[derive(Clone, Default)]
+pub struct NativeModuleLoaders {
+    pub socket: Option<OptionalModuleLoader<dyn crate::NativeWebSocketAdapter>>,
+    pub microservices: Option<OptionalModuleLoader<dyn NativeMicroservicesModule>>,
+}
+#[derive(Default)]
+struct LoadedModules {
+    loaders: NativeModuleLoaders,
+    preload: Option<Arc<dyn Fn() -> crate::adapters::StreamFuture + Send + Sync>>,
+    preloaded: tokio::sync::OnceCell<()>,
+    socket: tokio::sync::OnceCell<Option<Arc<dyn crate::NativeWebSocketAdapter>>>,
+    microservices: tokio::sync::OnceCell<Option<Arc<dyn NativeMicroservicesModule>>>,
+    registered: tokio::sync::OnceCell<Result<(), String>>,
+}
+enum CorsRegistration {
+    Policy(crate::security::cors::CorsPolicy),
+    Delegate(nest_common::CorsOptionsDelegate),
+}
 #[derive(Default)]
 struct RouterState {
     manual: Vec<ResolvedRoute>,
     discovered: Option<(Vec<ResolvedRoute>, crate::HttpRouterHooks)>,
     adapterInitialized: bool,
+    routerHooksRegistered: bool,
+    optionsApplied: bool,
     securityFrozen: bool,
+    securityHook: Option<Arc<crate::security::http_security_hook::HttpSecurityHook>>,
     securityHeadersEnabled: bool,
     csrfEnabled: bool,
-    corsRegistered: bool,
     parserBoundary: Option<usize>,
     wsAdapter: Option<Arc<dyn crate::NativeWebSocketAdapter>>,
     wsRegistered: bool,
@@ -40,23 +70,104 @@ struct RouterState {
 #[derive(Clone)]
 pub struct NestApplication {
     context: NestApplicationContext,
+    modules: Arc<LoadedModules>,
+    appOptions: Arc<nest_common::NestApplicationOptions>,
     adapter: Arc<dyn AbstractHttpAdapter>,
     routes: Arc<RoutesResolver>,
     middleware: Arc<MiddlewareModule>,
     routerState: Arc<Mutex<RouterState>>,
-    securityHook: Arc<crate::security::http_security_hook::HttpSecurityHook>,
     server: Arc<crate::adapters::http_server::ServerControl>,
+    // Dispatch clones must be able to query the real listener without
+    // keeping its accept loop alive after the owning application is dropped.
+    dispatchServer: Option<std::sync::Weak<crate::adapters::http_server::ServerControl>>,
     hooks: Arc<crate::adapters::http_hooks::HttpHooks>,
-    cors: Arc<std::sync::RwLock<Option<Arc<crate::security::cors::CorsPolicy>>>>,
+    cors: Arc<std::sync::RwLock<Vec<Arc<CorsRegistration>>>>,
+    platformServer: Option<nest_common::Instance>,
     bodyParser: Arc<crate::adapters::body_parser::BodyParserRegistry>,
     initLock: Arc<tokio::sync::Mutex<()>>,
-    closeLock: Arc<tokio::sync::Mutex<()>>,
+    closeFlight: crate::nest_application_context::ShutdownFlight,
     externalListenLock: Arc<tokio::sync::Mutex<()>>,
     externalDispatch: Arc<Mutex<Option<Arc<NestApplication>>>>,
     transports: Arc<crate::interfaces::native_transport_interface::TransportRegistry>,
 }
+// Inherent application methods win. Adapter-only methods are forwarded to
+// the same adapter registered with DI, without a second dispatch table.
+impl std::ops::Deref for NestApplication {
+    type Target = dyn AbstractHttpAdapter;
+    fn deref(&self) -> &Self::Target { self.adapter.as_ref() }
+}
 impl NestApplication {
+    /// Native packages are linked at compile time. A dynamically supplied
+    /// driver can request early loading without starting its transport.
+    pub async fn preloadLazyPackages(
+        &self,
+        loader: Option<Arc<dyn Fn() -> crate::adapters::StreamFuture + Send + Sync>>,
+    ) {
+        if let Some(load) = loader {
+            let _ = self.modules.preloaded.get_or_try_init(|| async {
+                crate::helpers::rethrow::invoke_callback(|| load()).await?
+            }).await;
+        }
+    }
+    async fn loadSocketModule(&self) -> Result<(), String> {
+        if self.getConfig().getIoAdapter().is_some() { return Ok(()); }
+        let Some(load) = &self.modules.loaders.socket else { return Ok(()) };
+        self.modules.socket.get_or_try_init(|| async {
+            crate::helpers::rethrow::invoke_callback(|| load()).await?
+        }).await?;
+        Ok(())
+    }
+    async fn loadMicroservicesModule(&self) -> Result<(), String> {
+        let Some(load) = &self.modules.loaders.microservices else { return Ok(()) };
+        let module = self.modules.microservices.get_or_try_init(|| async {
+            crate::helpers::rethrow::invoke_callback(|| load()).await?
+        }).await?;
+        if module.is_some() && let Some(preload) = &self.modules.preload {
+            self.modules.preloaded.get_or_try_init(|| async {
+                crate::helpers::rethrow::invoke_callback(|| preload()).await?
+            }).await?;
+        }
+        Ok(())
+    }
+    async fn registerModules(&self) -> Result<(), String> {
+        self.register_ws_inner().await?;
+        let Some(Some(module)) = self.modules.microservices.get() else { return Ok(()) };
+        self.modules.registered.get_or_init(|| async {
+            crate::helpers::rethrow::invoke_callback(|| {
+                module.register(self.context.clone(), self.appOptions.clone())
+            }).await??;
+            crate::helpers::rethrow::invoke_callback(|| module.setupClients(self.context.clone())).await?
+        }).await.clone()
+    }
     pub fn new(context: NestApplicationContext, adapter: Arc<dyn AbstractHttpAdapter>) -> Self {
+        Self::newWithOptions(context, adapter, Default::default(), None, Default::default(), None)
+    }
+    pub(crate) fn newWithOptions(
+        context: NestApplicationContext,
+        adapter: Arc<dyn AbstractHttpAdapter>,
+        mut appOptions: nest_common::NestApplicationOptions,
+        server: Option<Arc<crate::adapters::http_server::ServerControl>>,
+        loaders: NativeModuleLoaders,
+        preload: Option<Arc<dyn Fn() -> crate::adapters::StreamFuture + Send + Sync>>,
+    ) -> Self {
+        let options = context.container().contextOptions();
+        appOptions.context = nest_common::interfaces::NestApplicationContextOptions {
+            logger: options.logger.clone(),
+            snapshot: options.snapshot,
+            abortOnError: context.abortOnError,
+        };
+        let config = context.container().applicationConfig();
+        if appOptions.routeConflictPolicy.is_some() {
+            config.setRouteConflictPolicy(appOptions.routeConflictPolicy);
+        }
+        if appOptions.routeResolutionStrategy.is_some() {
+            config.setRouteResolutionStrategy(appOptions.routeResolutionStrategy);
+        }
+        let bodyParser = Arc::new(crate::adapters::body_parser::BodyParserRegistry::default());
+        bodyParser.configure(crate::adapters::HttpBodyParserOptions {
+            enabled: appOptions.bodyParser,
+            rawBody: appOptions.rawBody,
+        });
         let logger_container = Arc::downgrade(context.container());
         let routes = Arc::new(
             RoutesResolver::new(context.container().applicationConfig(), adapter.clone())
@@ -66,23 +177,72 @@ impl NestApplication {
                     }
                 })),
         );
-        Self {
+        let middleware = Arc::new(MiddlewareModule::forContainer(context.container()));
+        let mut app = Self {
             context,
+            modules: Arc::new(LoadedModules { loaders, preload, ..Default::default() }),
+            platformServer: None,
+            appOptions: Arc::new(appOptions),
             adapter,
             routes,
-            middleware: Arc::new(MiddlewareModule::new()),
+            middleware,
             routerState: Arc::new(Mutex::new(RouterState::default())),
-            securityHook: Arc::new(Default::default()),
-            server: Arc::new(Default::default()),
+            server: server.unwrap_or_default(),
+            dispatchServer: None,
             hooks: Arc::new(Default::default()),
             cors: Arc::new(Default::default()),
-            bodyParser: Arc::new(Default::default()),
+            bodyParser,
             initLock: Arc::new(tokio::sync::Mutex::new(())),
-            closeLock: Arc::new(tokio::sync::Mutex::new(())),
+            closeFlight: Default::default(),
             externalListenLock: Arc::new(tokio::sync::Mutex::new(())),
             externalDispatch: Arc::new(Mutex::new(None)),
             transports: Arc::new(Default::default()),
+        };
+        app.registerHttpServer();
+        app
+    }
+    fn registerHttpServer(&mut self) {
+        self.platformServer = self.createServer();
+    }
+    fn createServer(&self) -> Option<crate::injector::instance_wrapper::Instance> {
+        self.adapter.initHttpServer(&self.appOptions);
+        self.adapter.getHttpServer()
+    }
+    pub fn applyOptions(&self) -> Result<(), String> {
+        use nest_common::CorsSetting;
+        match &self.appOptions.cors {
+            CorsSetting::Disabled => Ok(()),
+            CorsSetting::Enabled => self.enableCors(Default::default()),
+            CorsSetting::Options(options) => self.enableCors(options.clone()),
+            CorsSetting::Delegate(delegate) => self.enableCorsWithDelegate(delegate.clone()),
         }
+    }
+    pub fn r#use(&self, middleware: crate::middleware::builder::Middleware) -> Result<&Self, String> {
+        self.httpAdapter().r#use(middleware)?;
+        Ok(self)
+    }
+    /// Path-scoped middleware is ordered with global middleware, including
+    /// requests that end in 404. Decorate only the user handler.
+    pub fn useAt(&self, path: &str, middleware: crate::middleware::builder::Middleware)
+        -> Result<&Self, String>
+    {
+        self.context.assertOpen()?;
+        let path = format!("/{}", path.trim_matches('/'));
+        if path == "/" { return self.r#use(middleware); }
+        let route = crate::middleware::utils::CompiledRoute::new(
+            crate::middleware::RouteInfo::new(path, None),
+        )?.withMatchingOptions(self.adapter.getRouteMatchingOptions())
+          .withPathOptions(self.adapter.getSecurityRouteMatchingOptions());
+        let handler = self.decorateDirect(middleware);
+        let _state = self.routerState.lock().unwrap();
+        self.middleware.useMiddleware(vec![Arc::new(move |request, response, next| {
+            match route.mountedRequest(&request) {
+                Ok(Some(mounted)) => handler(Arc::new(mounted), response, next),
+                Ok(None) => next(),
+                Err(error) => Box::pin(async move { Err(HttpError::new(400, error)) }),
+            }
+        })]);
+        Ok(self)
     }
     /// Application-scoped HTTP middleware, including requests that end in 404.
     pub fn useMiddleware(
@@ -104,14 +264,18 @@ impl NestApplication {
         &self,
         root: impl AsRef<std::path::Path>,
         options: crate::adapters::StaticAssetsOptions,
-    ) -> Result<(), String> {
+    ) -> Result<&Self, String> {
         self.context.assertOpen()?;
         let middleware = crate::adapters::static_assets::middleware(
             root.as_ref(),
             options,
             self.adapter.clone(),
         )?;
-        self.useMiddleware(vec![middleware])
+        self.useMiddleware(vec![middleware])?;
+        Ok(self)
+    }
+    pub fn useStaticAssetsWithOptions(&self, mount: crate::adapters::StaticAssetsMount) -> Result<&Self, String> {
+        self.useStaticAssets(mount.root, mount.options)
     }
     /// Serve static assets and render the SPA index once the normal router misses.
     pub fn useStaticAssetsWithFallback(
@@ -133,37 +297,46 @@ impl NestApplication {
         Ok(())
     }
     pub fn enableCors(&self, options: crate::security::cors::CorsOptions) -> Result<(), String> {
+        self.installCors(CorsRegistration::Policy(crate::security::cors::CorsPolicy::new(options)?))
+    }
+    pub fn enableCorsWithDelegate(&self, delegate: nest_common::CorsOptionsDelegate) -> Result<(), String> {
+        self.installCors(CorsRegistration::Delegate(delegate))
+    }
+    fn installCors(&self, registration: CorsRegistration) -> Result<(), String> {
         self.context.assertOpen()?;
-        let policy = Arc::new(crate::security::cors::CorsPolicy::new(options)?);
-        let mut state = self.routerState.lock().unwrap();
-        let previous = self.cors.write().unwrap().replace(policy);
-        if !state.corsRegistered {
-            let cors = self.cors.clone();
-            let adapter = self.adapter.clone();
-            self.middleware
-                .useMiddleware(vec![Arc::new(move |request, response, next| {
-                    let policy = cors.read().unwrap().clone();
-                    let adapter = adapter.clone();
-                    Box::pin(async move {
-                        if let Some(policy) = policy
-                            && let Some(status) =
-                                policy.apply(adapter.as_ref(), &request, &response)?
-                        {
-                            return adapter
-                                .reply(&response, None, Some(status))
-                                .map_err(HttpError::Unknown);
+        let policy = Arc::new(registration);
+        let _state = self.routerState.lock().unwrap();
+        self.cors.write().unwrap().push(policy.clone());
+        let policy = Arc::downgrade(&policy);
+        let adapter = self.adapter.clone();
+        self.middleware
+            .useMiddleware(vec![Arc::new(move |request, response, next| {
+                let policy = policy.upgrade();
+                let adapter = adapter.clone();
+                Box::pin(async move {
+                    let Some(registration) = policy else { return next().await };
+                    let dynamic;
+                    let selected = match registration.as_ref() {
+                        CorsRegistration::Policy(policy) => policy,
+                        CorsRegistration::Delegate(delegate) => {
+                            let options = delegate(&request).map_err(HttpError::Unknown)?;
+                            dynamic = crate::security::cors::CorsPolicy::new(options)
+                                .map_err(HttpError::Unknown)?;
+                            &dynamic
                         }
-                        next().await
-                    })
-                })]);
-            state.corsRegistered = true;
-        }
-        drop(state);
-        drop(previous);
+                    };
+                    if let Some(status) = selected.apply(adapter.as_ref(), &request, &response)? {
+                        return adapter
+                            .reply(&response, None, Some(status))
+                            .map_err(HttpError::Unknown);
+                    }
+                    next().await
+                })
+            })]);
         Ok(())
     }
     pub fn disableCors(&self) {
-        let previous = self.cors.write().unwrap().take();
+        let previous = std::mem::take(&mut *self.cors.write().unwrap());
         drop(previous);
     }
     pub fn useBodyParser(
@@ -172,6 +345,27 @@ impl NestApplication {
     ) -> Result<(), String> {
         self.context.assertOpen()?;
         self.bodyParser.configure(options);
+        Ok(())
+    }
+    /// Register a parser at this middleware position. Raw bytes follow the
+    /// application rawBody setting, including when default parsing is disabled.
+    pub fn useBodyParserFor(&self, kind: crate::adapters::BodyParserType,
+        media: Option<&str>, limit: Option<usize>) -> Result<&Self, String> {
+        self.context.assertOpen()?;
+        let _state = self.routerState.lock().unwrap();
+        self.bodyParser.mount(media.unwrap_or(kind.mediaType()), crate::adapters::body_parser::ParserMount {
+            kind, limit, boundary: self.middleware.globalCount(),
+        })?;
+        Ok(self)
+    }
+    pub fn registerParserMiddleware(&self) -> Result<(), String> {
+        self.context.assertOpen()?;
+        let options = self.getBodyParserOptions();
+        if options.enabled {
+            self.adapter.registerParserMiddleware(&self.getConfig().getGlobalPrefix(), options.rawBody)?;
+        }
+        let mut state = self.routerState.lock().unwrap();
+        state.parserBoundary.get_or_insert_with(|| self.middleware.globalCount());
         Ok(())
     }
     pub fn getBodyParserOptions(&self) -> crate::adapters::HttpBodyParserOptions {
@@ -251,6 +445,9 @@ impl NestApplication {
     pub fn setOnResponsePrepared(&self, hook: Option<crate::adapters::ResponsePreparedHook>) {
         self.hooks.set_response(hook);
     }
+    pub fn setOnResponseHook(&self, hook: Option<crate::adapters::ResponsePreparedHook>) {
+        self.hooks.set_finish(hook);
+    }
     pub fn setOnResponseBodyFinished(
         &self,
         hook: Option<crate::adapters::ResponseBodyFinishedHook>,
@@ -317,18 +514,21 @@ impl NestApplication {
         Ok(())
     }
     /// Called under routerState: insert exactly once at the first feature's registration point.
-    fn registerSecurityHook(&self, state: &RouterState) {
-        if state.csrfEnabled || state.securityHeadersEnabled {
-            return;
+    fn getSecurityHook(&self, state: &mut RouterState)
+        -> Arc<crate::security::http_security_hook::HttpSecurityHook>
+    {
+        if let Some(hook) = &state.securityHook {
+            return hook.clone();
         }
-        let hook = self.securityHook.clone();
+        let hook = Arc::new(crate::security::http_security_hook::HttpSecurityHook::default());
+        let shared = hook.clone();
         let adapter = self.adapter.clone();
         let config = self.getConfig();
         self.middleware
             .useMiddleware(vec![Arc::new(move |request, response, next| {
-                let (hook, adapter, config) = (hook.clone(), adapter.clone(), config.clone());
+                let (hook, adapter, config) = (shared.clone(), adapter.clone(), config.clone());
                 Box::pin(async move {
-                    let versioning = config.getVersioning();
+                    let versioning = config.getVersioningOptions();
                     if let Some(error) = hook
                         .handleWithVersioning(
                             adapter.as_ref(),
@@ -343,11 +543,13 @@ impl NestApplication {
                     next().await
                 })
             })]);
+        state.securityHook = Some(hook.clone());
+        hook
     }
     pub fn useSecurityHeaders(
         &self,
         options: &std::collections::BTreeMap<String, crate::adapters::HttpValue>,
-    ) -> Result<(), String> {
+    ) -> Result<&Self, String> {
         let mut state = self.routerState.lock().unwrap();
         self.assertSecurityFeatureCanBeEnabled(&state, false)?;
         let resolved = crate::security::security_headers::resolveSecurityHeaders(options)
@@ -359,23 +561,21 @@ impl NestApplication {
         {
             self.adapter.disablePoweredBy()?;
         }
-        self.securityHook.setHeaders(resolved);
-        self.registerSecurityHook(&state);
+        self.getSecurityHook(&mut state).setHeaders(resolved);
         state.securityHeadersEnabled = true;
-        Ok(())
+        Ok(self)
     }
     pub fn enableCsrfProtection(
         &self,
         options: crate::security::cross_origin_protection::CsrfProtectionOptions,
-    ) -> Result<(), String> {
+    ) -> Result<&Self, String> {
         let mut state = self.routerState.lock().unwrap();
         self.assertSecurityFeatureCanBeEnabled(&state, true)?;
         let protection =
             crate::security::cross_origin_protection::CrossOriginProtection::new(options)?;
-        self.securityHook.setCrossOriginProtection(protection);
-        self.registerSecurityHook(&state);
+        self.getSecurityHook(&mut state).setCrossOriginProtection(protection);
         state.csrfEnabled = true;
-        Ok(())
+        Ok(self)
     }
     /// Route list is expressed in served paths (use RouteInfoPathExtractor for logical paths).
     /// Version-specific exclusions use the same parser as route selection.
@@ -389,8 +589,7 @@ impl NestApplication {
         let protection =
             crate::security::cross_origin_protection::CrossOriginProtection::new(options)?
                 .resolveExclusions(routes)?;
-        self.securityHook.setCrossOriginProtection(protection);
-        self.registerSecurityHook(&state);
+        self.getSecurityHook(&mut state).setCrossOriginProtection(protection);
         state.csrfEnabled = true;
         Ok(())
     }
@@ -404,9 +603,10 @@ impl NestApplication {
         self.assertSecurityFeatureCanBeEnabled(&state, true)?;
         let protection =
             crate::security::cross_origin_protection::CrossOriginProtection::new(options)?;
-        self.securityHook
+        // Reject invalid exclusions before taking a middleware slot.
+        protection.clone().resolveExclusions(routes.clone())?;
+        self.getSecurityHook(&mut state)
             .setLogicalCrossOriginProtection(protection, routes)?;
-        self.registerSecurityHook(&state);
         state.csrfEnabled = true;
         Ok(())
     }
@@ -430,34 +630,54 @@ impl NestApplication {
     ) -> Result<(), String> {
         self.adapter.clearCookie(response, name, options)
     }
-    /// Register a native application-local engine, not a Node view engine name.
+    pub fn setLocal(&self, key: impl Into<String>, value: impl Into<serde_json::Value>) -> Result<&Self, String> {
+        self.context.assertOpen()?;
+        self.getConfig().setLocal(key, value.into());
+        Ok(self)
+    }
+    pub fn setBaseViewsDir(&self, directory: impl Into<crate::application_config::ViewDirectories>) -> Result<&Self, String> {
+        self.context.assertOpen()?;
+        self.getConfig().setViewDirectories(directory.into());
+        Ok(self)
+    }
+    pub fn registerViewEngine(&self, name: &str, renderer: crate::router::router_response_controller::ViewRenderer)
+        -> Result<&Self, String>
+    {
+        self.context.assertOpen()?;
+        self.getConfig().registerViewEngine(name, renderer)?;
+        Ok(self)
+    }
+    /// Select a registered engine by extension or supply a renderer directly.
     pub fn setViewEngine(
         &self,
-        renderer: crate::router::router_response_controller::ViewRenderer,
-    ) -> Result<(), String> {
+        renderer: impl Into<crate::application_config::ViewEngine>,
+    ) -> Result<&Self, String> {
         self.context.assertOpen()?;
-        self.getConfig().setViewRenderer(Some(renderer));
-        Ok(())
+        self.getConfig().setViewEngine(renderer.into())?;
+        Ok(self)
     }
     /// Store a native WebSocket adapter. As in upstream, changing it after
     /// gateway registration does not rebind gateways that are already registered.
     pub fn useWebSocketAdapter(
         &self,
         adapter: Arc<dyn crate::NativeWebSocketAdapter>,
-    ) -> Result<(), String> {
+    ) -> Result<&Self, String> {
         self.context.assertOpen()?;
         let state = self.routerState.lock().unwrap();
-        let late = state.wsAdapter.is_some() || state.securityFrozen;
+        let late = state.wsRegistered;
         self.getConfig().setIoAdapter(Arc::new(adapter));
         drop(state);
         if late {
-            self.context.container().logger().log("useWebSocketAdapter() called after gateway registration began; existing gateways remain bound to their original adapter");
+            nest_common::Logger::new("NestApplication").warn(
+                "useWebSocketAdapter() was called after gateway registration. Existing gateways remain bound to their original adapter.",
+            );
         }
-        Ok(())
+        Ok(self)
     }
     pub async fn registerWsModule(&self) -> Result<(), String> {
         let _init = self.initLock.lock().await;
         self.context.assertOpen()?;
+        self.loadSocketModule().await?;
         self.register_ws_inner().await
     }
     async fn register_ws_inner(&self) -> Result<(), String> {
@@ -472,15 +692,16 @@ impl NestApplication {
             if state.wsRegistered {
                 return Ok(());
             }
-            let Some(adapter) = self.getConfig().getIoAdapter() else {
+            let adapter = if let Some(adapter) = self.getConfig().getIoAdapter() {
+                let adapter = adapter
+                    .downcast::<Arc<dyn crate::NativeWebSocketAdapter>>()
+                    .map_err(|_| "application IO adapter does not implement NativeWebSocketAdapter".to_owned())?;
+                (*adapter).clone()
+            } else if let Some(Some(adapter)) = self.modules.socket.get() {
+                adapter.clone()
+            } else {
                 return Ok(());
             };
-            let adapter = adapter
-                .downcast::<Arc<dyn crate::NativeWebSocketAdapter>>()
-                .map_err(|_| {
-                    "application IO adapter does not implement NativeWebSocketAdapter".to_owned()
-                })?;
-            let adapter = (*adapter).clone();
             // Retain even a partially registered driver so close can clean it up.
             state.wsAdapter = Some(adapter.clone());
             adapter
@@ -523,6 +744,8 @@ impl NestApplication {
             }
             state.wsAdapter.clone()
         };
+        let unused = self.modules.socket.get().and_then(Option::as_ref)
+            .filter(|loaded| !adapter.as_ref().is_some_and(|active| Arc::ptr_eq(active, loaded)));
         let result = if let Some(adapter) = adapter {
             // close() stops accepting clients and releases all registered gateway
             // resources, including a partially registered adapter.
@@ -532,10 +755,18 @@ impl NestApplication {
         } else {
             Ok(())
         };
+        let result = if let Some(module) = unused {
+            result.and(crate::helpers::rethrow::invoke_callback(|| module.close()).await.and_then(|v| v))
+        } else { result };
         let mut state = self.routerState.lock().unwrap();
         state.wsAccepted = false;
         state.wsCloseResult = Some(result.clone());
         result
+    }
+    /// Registration uses this application's live router and middleware state.
+    /// getHttpAdapter retains the independently owned transport handle.
+    pub fn httpAdapter(&self) -> crate::HttpAdapter<'_, Self> {
+        crate::HttpAdapter::new(self)
     }
     pub fn getHttpAdapter(&self) -> Arc<dyn AbstractHttpAdapter> {
         self.adapter.clone()
@@ -562,11 +793,18 @@ impl NestApplication {
     ) -> Result<crate::injector::abstract_instance_resolver::InstanceResult, String> {
         self.context.resolve(token, context, options).await
     }
-    pub async fn select(
+    pub async fn select<Kind>(
         &self,
-        definition: &crate::interfaces::module_definition_interface::ModuleDefinition,
+        definition: impl crate::interfaces::module_definition_interface::IntoModuleDefinition<Kind>,
     ) -> Result<NestApplicationContext, String> {
         self.context.select(definition).await
+    }
+    pub async fn selectWithOptions<Kind>(
+        &self,
+        definition: impl crate::interfaces::module_definition_interface::IntoModuleDefinition<Kind>,
+        options: nest_common::SelectOptions,
+    ) -> Result<NestApplicationContext, String> {
+        self.context.selectWithOptions(definition, options).await
     }
     pub fn registerRequestByContextId(
         &self,
@@ -577,6 +815,12 @@ impl NestApplication {
     }
     pub fn getConfig(&self) -> Arc<ApplicationConfig> {
         self.context.container().applicationConfig()
+    }
+    pub(crate) fn setMountedFallback(&self, prefix: String,
+        handler: Option<crate::router::router_proxy::RouterProxyCallback>) -> Result<(), String> {
+        self.context.assertOpen()?;
+        self.routes.setMountedFallback(prefix, handler);
+        Ok(())
     }
     /// Application-specific not-found callback. An unsent result falls through to 404 filters.
     pub fn setNotFoundHandler(
@@ -597,21 +841,29 @@ impl NestApplication {
         self.routes.setErrorHandler(handler);
         Ok(())
     }
-    pub fn registerRouter(&self, routes: Vec<ResolvedRoute>) -> Result<(), String> {
+    fn bindRouteHook(&self, routes: &mut [ResolvedRoute]) {
+        let hook = self.getOnRouteTriggered();
+        for route in routes {
+            route.routeHook = hook.clone();
+        }
+    }
+    pub fn registerRouter(&self, mut routes: Vec<ResolvedRoute>) -> Result<(), String> {
         self.context.assertOpen()?;
+        self.bindRouteHook(&mut routes);
         let mut state = self.routerState.lock().unwrap();
         let mut combined = routes.clone();
         let hooks = state.discovered.as_ref().map(|(discovered, hooks)| {
             combined.extend(discovered.iter().cloned());
             hooks
         });
-        self.routes.publishRoutes(combined, hooks)?;
+        self.routes.publishRoutes(combined, hooks.filter(|_| state.routerHooksRegistered))?;
         state.manual = routes;
         Ok(())
     }
     /// Register one native HTTP handler without replacing previously registered routes.
-    pub fn registerHttpRoute(&self, route: ResolvedRoute) -> Result<(), String> {
+    pub fn registerHttpRoute(&self, mut route: ResolvedRoute) -> Result<(), String> {
         self.context.assertOpen()?;
+        self.bindRouteHook(std::slice::from_mut(&mut route));
         let mut state = self.routerState.lock().unwrap();
         let mut manual = state.manual.clone();
         manual.push(route);
@@ -620,25 +872,25 @@ impl NestApplication {
             combined.extend(discovered.iter().cloned());
             hooks
         });
-        self.routes.publishRoutes(combined, hooks)?;
+        self.routes.publishRoutes(combined, hooks.filter(|_| state.routerHooksRegistered))?;
         state.manual = manual;
         Ok(())
     }
     pub fn registerMiddleware(&self, module: &str, mut config: Vec<MiddlewareConfiguration>) {
-        let caseSensitive = self.adapter.getRouteMatchingOptions().caseSensitive;
+        let matching = self.adapter.getRouteMatchingOptions();
         let pathOptions = self.adapter.getSecurityRouteMatchingOptions();
         for entry in &mut config {
             entry.forRoutes = std::mem::take(&mut entry.forRoutes)
                 .into_iter()
                 .map(|r| {
-                    r.withCaseSensitivity(caseSensitive)
+                    r.withMatchingOptions(matching)
                         .withPathOptions(pathOptions)
                 })
                 .collect();
             entry.exclude = std::mem::take(&mut entry.exclude)
                 .into_iter()
                 .map(|r| {
-                    r.withCaseSensitivity(caseSensitive)
+                    r.withMatchingOptions(matching)
                         .withPathOptions(pathOptions)
                 })
                 .collect();
@@ -652,23 +904,27 @@ impl NestApplication {
         self.init().await?;
         let _init = self.initLock.lock().await;
         self.context.assertOpen()?;
+        self.registerDiscoveredRouter().await
+    }
+    /// Use the same conflict checks, ordering and publication for bootstrap
+    /// and a refresh. Keep the previous snapshot on registration failure.
+    async fn registerDiscoveredRouter(&self) -> Result<(), String> {
         let _graph = self.context.container().tryGraphRead()?;
-        let (discovered, hooks) = self
+        let (mut discovered, hooks) = self
             .routes
             .resolveModuleRoutesWithHooks(self.context.container())?;
-        let configurations = self.middleware.loadMiddlewareConfigurationForMatching(
+        self.bindRouteHook(&mut discovered);
+        let (configurations, order) = self.middleware.loadMiddlewareConfigurationForMatching(
             self.context.container(),
             &discovered,
-            self.adapter.getRouteMatchingOptions().caseSensitive,
+            self.adapter.getRouteMatchingOptions(),
             self.adapter.getSecurityRouteMatchingOptions(),
-        )?;
+            true,
+        ).await?;
         let mut state = self.routerState.lock().unwrap();
         let mut combined = state.manual.clone();
         combined.extend(discovered.clone());
-        self.routes.publishRoutes(combined, Some(&hooks))?;
-        self.middleware
-            .container
-            .replaceGeneratedConfigurations(configurations);
+        self.routes.publishRoutes(combined, state.routerHooksRegistered.then_some(&hooks))?;
         if self.context.container().contextOptions().snapshot {
             self.context
                 .container()
@@ -678,19 +934,26 @@ impl NestApplication {
                         .iter()
                         .filter_map(|r| r.graphEntrypoint.clone())
                         .collect(),
+                    self.context.container(),
+                    &configurations,
                 );
         }
+        self.middleware.container.publish(configurations, order);
         state.discovered = Some((discovered, hooks));
         Ok(())
     }
-    pub async fn init(&self) -> Result<(), String> {
+    fn httpReady(&self) -> bool {
         let ready = {
             let state = self.routerState.lock().unwrap();
             state.adapterInitialized
+                && state.routerHooksRegistered
                 && state.discovered.is_some()
                 && (!state.wsRegistered || state.wsAccepted)
         };
-        if ready && self.context.isInitialized() {
+        ready && self.context.isInitialized()
+    }
+    pub async fn init(&self) -> Result<(), String> {
+        if self.httpReady() {
             return self.context.assertOpen();
         }
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -705,6 +968,7 @@ impl NestApplication {
     async fn init_inner(&self) -> Result<(), String> {
         let _init = self.initLock.lock().await;
         self.context.assertOpen()?;
+        if self.httpReady() { return Ok(()); }
         struct Flush<'a>(&'a NestApplicationContext);
         impl Drop for Flush<'_> {
             fn drop(&mut self) {
@@ -712,9 +976,18 @@ impl NestApplication {
             }
         }
         let _flush = Flush(&self.context);
+        let (socket, microservices) = tokio::join!(self.loadSocketModule(), self.loadMicroservicesModule());
+        socket?;
+        microservices?;
+        if !self.routerState.lock().unwrap().optionsApplied {
+            self.applyOptions()?;
+            self.routerState.lock().unwrap().optionsApplied = true;
+        }
         let adapter_initialized = {
             let mut state = self.routerState.lock().unwrap();
-            self.securityHook.init(self.getConfig())?;
+            if !state.securityFrozen && let Some(hook) = &state.securityHook {
+                hook.init(self.getConfig())?;
+            }
             state.securityFrozen = true;
             state.adapterInitialized
         };
@@ -722,67 +995,59 @@ impl NestApplication {
             crate::helpers::rethrow::invoke_callback(|| self.adapter.init()).await??;
             self.routerState.lock().unwrap().adapterInitialized = true;
         }
-        {
-            let mut state = self.routerState.lock().unwrap();
-            if state.parserBoundary.is_none() {
-                state.parserBoundary = Some(self.middleware.globalCount());
-            }
+        if self.routerState.lock().unwrap().parserBoundary.is_none() {
+            self.registerParserMiddleware()?;
         }
-        self.register_ws_inner().await?;
-        let needsRegistration = self.routerState.lock().unwrap().discovered.is_none();
-        if needsRegistration {
-            let _graph = self.context.container().tryGraphRead()?;
-            let (discovered, hooks) = self
-                .routes
-                .resolveModuleRoutesWithHooks(self.context.container())?;
-            let configurations = self.middleware.loadMiddlewareConfigurationForMatching(
-                self.context.container(),
-                &discovered,
-                self.adapter.getRouteMatchingOptions().caseSensitive,
-                self.adapter.getSecurityRouteMatchingOptions(),
-            )?;
-            let mut state = self.routerState.lock().unwrap();
-            if state.discovered.is_none() {
-                let mut combined = state.manual.clone();
-                combined.extend(discovered.clone());
-                self.routes.publishRoutes(combined, Some(&hooks))?;
-                if self.context.container().contextOptions().snapshot {
-                    self.context
-                        .container()
-                        .serializedGraph()
-                        .replaceHttpEntrypoints(
-                            discovered
-                                .iter()
-                                .filter_map(|r| r.graphEntrypoint.clone())
-                                .collect(),
-                        );
-                }
-                self.middleware
-                    .container
-                    .replaceGeneratedConfigurations(configurations);
-                state.discovered = Some((discovered, hooks));
-            }
+        self.registerModules().await?;
+        if self.routerState.lock().unwrap().discovered.is_none() {
+            self.registerDiscoveredRouter().await?;
         }
-        self.context.init().await?;
-        self.accept_ws_clients()
+        self.context.initWithRouterHooks(|| self.registerRouterHooks()).await?;
+        self.accept_ws_clients()?;
+        self.context.container().logger().log(crate::constants::Messages::APPLICATION_READY);
+        Ok(())
+    }
+    fn registerRouterHooks(&self) -> Result<(), String> {
+        let mut state = self.routerState.lock().unwrap();
+        if state.routerHooksRegistered {
+            return Ok(());
+        }
+        let (_, hooks) = state.discovered.as_ref().ok_or("HTTP routes not registered")?;
+        // Use the already sorted snapshot, including any manual routes added
+        // by onModuleInit. The adapter contract permits repeated publication.
+        let routes = self.routes.getRoutes();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.adapter.registerResolvedRoutesWithHooks(&routes, hooks)
+        })).map_err(|_| "adapter router hook registration panicked".to_owned())??;
+        state.routerHooksRegistered = true;
+        Ok(())
     }
     /// The accept loop owns a dispatch-only clone, not the listener control Arc.
     pub(crate) fn forTransport(&self) -> Self {
         Self {
+            platformServer: None,
             server: Arc::new(Default::default()),
+            dispatchServer: Some(self.dispatchServer.clone().unwrap_or_else(|| Arc::downgrade(&self.server))),
             externalDispatch: Arc::new(Mutex::new(None)),
             ..self.clone()
         }
     }
-    pub async fn listen(&self, port: u16) -> Result<std::net::SocketAddr, String> {
+    pub async fn listen(&self, port: impl ToString) -> Result<std::net::SocketAddr, String> {
         self.listenWithHost(port, "0.0.0.0").await
+    }
+    pub async fn listenWithCallback(
+        &self, port: impl ToString, host: Option<&str>, callback: impl FnOnce(),
+    ) -> Result<std::net::SocketAddr, String> {
+        let address = self.listenWithHost(port, host.unwrap_or("0.0.0.0")).await?;
+        callback();
+        Ok(address)
     }
     pub async fn listenWithHost(
         &self,
-        port: u16,
+        port: impl ToString,
         host: &str,
     ) -> Result<std::net::SocketAddr, String> {
-        self.listenWithOptions(port, host, Default::default()).await
+        self.listenWithOptions(crate::adapters::http_adapter::parsePort(port)?, host, Default::default()).await
     }
     pub async fn listenWithOptions(
         &self,
@@ -909,20 +1174,35 @@ impl NestApplication {
         if let Some(info) = self.routerState.lock().unwrap().externalListener.clone() {
             return Some(info);
         }
-        self.server.listenerInfo().await
+        self.nativeServer()?.listenerInfo().await
+    }
+    fn nativeServer(&self) -> Option<Arc<crate::adapters::http_server::ServerControl>> {
+        match &self.dispatchServer {
+            Some(weak) => weak.upgrade(),
+            None => Some(self.server.clone()),
+        }
     }
     pub fn getPlatformHttpServer(&self) -> Option<crate::injector::instance_wrapper::Instance> {
-        self.adapter.underlyingServer()
+        self.platformServer.clone().or_else(|| self.adapter.getHttpServer()).or_else(|| {
+            if self.adapter.supportsNetworkTransport() && !self.adapter.ownsHttpServer() {
+                Some(self.nativeServer()? as crate::injector::instance_wrapper::Instance)
+            } else {
+                None
+            }
+        })
     }
-    /// Native counterpart: TCP listener address; IPC uses getListenerInfo().
-    pub async fn getHttpServer(&self) -> Option<std::net::SocketAddr> {
+    pub fn getHttpServer(&self) -> Option<crate::injector::instance_wrapper::Instance> {
+        self.getPlatformHttpServer()
+    }
+    /// TCP listener address. IPC uses getListenerInfo().
+    pub async fn getHttpAddress(&self) -> Option<std::net::SocketAddr> {
         match self.getListenerInfo().await?.address {
             crate::HttpBoundAddress::Tcp(addr) => Some(addr),
             crate::HttpBoundAddress::Ipc(_) => None,
         }
     }
-    pub async fn getUnderlyingHttpServer(&self) -> Option<std::net::SocketAddr> {
-        self.getHttpServer().await
+    pub fn getUnderlyingHttpServer(&self) -> Option<crate::injector::instance_wrapper::Instance> {
+        self.getPlatformHttpServer()
     }
     pub async fn getUrl(&self) -> Result<String, String> {
         let info = self
@@ -964,37 +1244,25 @@ impl NestApplication {
         format!("http://{addr}")
     }
     pub async fn host(&self) -> Option<String> {
-        self.getHttpServer().await.map(|addr| addr.ip().to_string())
+        self.getHttpAddress().await.map(|addr| addr.ip().to_string())
     }
     pub fn getProtocol(&self) -> &'static str {
-        if self
-            .routerState
-            .lock()
-            .unwrap()
-            .externalListener
-            .as_ref()
-            .is_some_and(|info| info.secure)
-        {
-            "https"
+        let secure = if self.adapter.ownsHttpServer() {
+            self.routerState.lock().unwrap().externalListener.as_ref()
+                .is_some_and(|info| info.secure)
         } else {
-            "http"
-        }
+            self.nativeServer().and_then(|server| server.secure())
+                .unwrap_or_else(|| self.getConfig().tcpHandshake.get().is_some())
+        };
+        if secure { "https" } else { "http" }
     }
     /// Connect a separately linked native microservice driver to this DI container.
     pub fn connectMicroservice(
         &self,
         name: impl Into<String>,
         driver: Arc<dyn crate::NativeTransport>,
-    ) -> Result<(), String> {
-        // Preserve the existing native API (listener registration at start and shared config).
-        self.connectMicroserviceWithOptions(
-            name,
-            driver,
-            crate::HybridApplicationOptions {
-                inheritAppConfig: true,
-                deferInitialization: true,
-            },
-        )
+    ) -> Result<crate::ConnectedMicroservice, String> {
+        self.connectMicroserviceWithOptions(name, driver, Default::default())
     }
     /// Equivalent to upstream hybrid application options. No additional DI container.
     pub fn connectMicroserviceWithOptions(
@@ -1002,61 +1270,49 @@ impl NestApplication {
         name: impl Into<String>,
         driver: Arc<dyn crate::NativeTransport>,
         options: crate::HybridApplicationOptions,
-    ) -> Result<(), String> {
+    ) -> Result<crate::ConnectedMicroservice, String> {
         self.context.assertOpen()?;
         self.transports
             .register(name.into(), driver, &self.context, options)
     }
-    pub fn getMicroservices(&self) -> Vec<crate::ConnectedTransport> {
+    pub fn getMicroservices(&self) -> Vec<crate::ConnectedMicroservice> {
+        self.transports.services(&self.context)
+    }
+    pub fn getTransportRegistrations(&self) -> Vec<crate::ConnectedTransport> {
         self.transports.entries()
     }
     pub async fn startAllMicroservices(&self) -> Result<(), String> {
+        self.context.assertNotInPreviewMode("startAllMicroservices")?;
+        self.context.assertOpen()?;
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let app = self.clone();
-            return runtime
-                .spawn(async move { app.start_all_microservices_inner().await })
-                .await
-                .map_err(|e| format!("Microservice startup task failed: {e}"))?;
+            // Keep ownership of all starts after the caller observes the first
+            // error. closeAll can interrupt the outstanding starts via shutdown.
+            let (sender, mut failure) = tokio::sync::oneshot::channel();
+            let transports = self.transports.clone();
+            let context = self.context.clone();
+            let mut task = runtime.spawn(async move {
+                transports.startAllReporting(context, Some(sender)).await
+            });
+            tokio::select! {
+                biased;
+                Ok(error) = &mut failure => return Err(error),
+                result = &mut task => return result.map_err(|e| format!("Microservice startup task failed: {e}"))?,
+            }
         }
-        self.start_all_microservices_inner().await
-    }
-    async fn start_all_microservices_inner(&self) -> Result<(), String> {
-        self.context
-            .assertNotInPreviewMode("startAllMicroservices")?;
         // Connected microservices do not own HTTP initialization or shared DI
         // lifecycle hooks. NestApplication::init/listen runs those hooks once.
-        self.context.assertOpen()?;
         self.transports.startAll(self.context.clone()).await
     }
     pub async fn close(&self) -> Result<(), String> {
         self.closeWithSignal(None).await
     }
     pub async fn closeWithSignal(&self, signal: Option<String>) -> Result<(), String> {
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let app = self.clone();
-            return runtime
-                .spawn(async move { app.close_inner(signal).await })
-                .await
-                .map_err(|e| format!("HTTP shutdown task failed: {e}"))?;
-        }
-        self.close_inner(signal).await
+        let app = self.clone();
+        self.closeFlight.run(async move { app.close_inner(signal).await }).await
     }
     async fn close_inner(&self, signal: Option<String>) -> Result<(), String> {
-        let _close = self.closeLock.lock().await;
         let _external = self.externalListenLock.lock().await;
-        // Stop accepting and drain active transport requests before destroying DI
-        // providers. This intentionally strengthens upstream's resource ordering.
-        let external = self.transports.closeAll().await;
-        // A gateway can own pending HTTP requests, such as Engine.IO long polling.
-        // Signal both transports before waiting for either to drain.
-        let (transport, ws) = tokio::join!(self.server.stop(), async {
-            let _init = self.initLock.lock().await;
-            self.close_ws().await
-        });
-        self.context
-            .container()
-            .getHttpAdapterHostRef()
-            .set_listening(false);
+        // Wait for a partial or successful init before invoking driver hooks.
         let _init = self.initLock.lock().await;
         let before = self.prepareAdapterClose().await;
         let lifecycle = self
@@ -1065,14 +1321,7 @@ impl NestApplication {
             .await;
         // Context can already have been closed via a selected view. Still dispose the adapter.
         let disposal = self.disposeAdapter().await;
-        self.routerState.lock().unwrap().externalListener = None;
-        self.externalDispatch.lock().unwrap().take();
-        external
-            .and(transport)
-            .and(ws)
-            .and(before)
-            .and(lifecycle)
-            .and(disposal)
+        before.and(lifecycle).and(disposal)
     }
     async fn prepareAdapterClose(&self) -> Result<(), String> {
         if let Some(result) = self.routerState.lock().unwrap().adapterBeforeClosed.clone() {
@@ -1088,9 +1337,20 @@ impl NestApplication {
         if let Some(result) = self.routerState.lock().unwrap().adapterClosed.clone() {
             return result;
         }
-        let result = crate::helpers::rethrow::invoke_callback(|| self.adapter.close())
-            .await
-            .and_then(|v| v);
+        // Gateways can own pending HTTP long polls. Close them before
+        // joining the listener. Continue teardown even when a driver fails.
+        let socket = self.close_ws().await;
+        let module_result = if let Some(Some(module)) = self.modules.microservices.get() {
+            crate::helpers::rethrow::invoke_callback(|| module.close()).await.and_then(|v| v)
+        } else { Ok(()) };
+        let server = self.server.stop().await;
+        let adapter = crate::helpers::rethrow::invoke_callback(|| self.adapter.close())
+            .await.and_then(|v| v);
+        self.context.container().getHttpAdapterHostRef().set_listening(false);
+        self.routerState.lock().unwrap().externalListener = None;
+        self.externalDispatch.lock().unwrap().take();
+        let connected = self.transports.closeAll().await;
+        let result = socket.and(module_result).and(server).and(adapter).and(connected);
         self.routerState.lock().unwrap().adapterClosed = Some(result.clone());
         result
     }
@@ -1108,11 +1368,21 @@ impl NestApplication {
         let app = self.clone();
         self.context
             .registerShutdownHooks(signals, move |signal| async move {
-                app.closeWithSignal(Some(signal)).await
+                let result = app.closeWithSignal(Some(signal.clone())).await;
+            crate::hooks::shutdown_signals::terminate_after_shutdown(&signal, result)
             })
     }
     pub fn useLogger(&self, logger: Option<crate::errors::exception_handler::LogSink>) {
         self.context.useLogger(logger);
+    }
+    pub fn useLoggerService(&self, logger: std::sync::Arc<dyn nest_common::LoggerService>) {
+        self.context.useLoggerService(logger);
+    }
+    pub fn useLogLevels(&self, levels: Vec<nest_common::LogLevel>) {
+        self.context.useLogLevels(levels);
+    }
+    pub fn useLocalLogger(&self, logger: Option<crate::errors::exception_handler::LogSink>) {
+        self.context.useLocalLogger(logger);
     }
     pub fn flushLogs(&self) {
         self.context.flushLogs();
@@ -1120,18 +1390,21 @@ impl NestApplication {
     pub fn flushLogsOnOverride(&self) {
         self.context.flushLogsOnOverride();
     }
-    pub fn setGlobalPrefix(&self, prefix: &str) {
-        self.getConfig().setGlobalPrefix(prefix)
+    pub fn setGlobalPrefix(&self, prefix: &str) -> &Self {
+        self.getConfig().setGlobalPrefix(prefix);
+        self
     }
     pub fn setGlobalPrefixWithOptions(
         &self,
         prefix: &str,
         options: crate::application_config::GlobalPrefixOptions,
-    ) {
+    ) -> &Self {
         self.getConfig().set_global_prefix_config(prefix, options);
+        self
     }
-    pub fn enableVersioning(&self, options: crate::application_config::VersioningOptions) {
+    pub fn enableVersioning(&self, options: impl crate::application_config::IntoVersioningOptions) -> &Self {
         self.getConfig().enableVersioning(options);
+        self
     }
     /// `None` entries represent VERSION_NEUTRAL. The legacy API is unchanged.
     pub fn enableVersioningWithDefault(
@@ -1160,7 +1433,7 @@ impl NestApplication {
             );
         }
     }
-    pub fn useGlobalGuards(&self, guards: Vec<crate::guards::guards_consumer::Guard>) {
+    pub fn useGlobalGuards(&self, guards: Vec<crate::guards::guards_consumer::Guard>) -> &Self {
         let count = guards.len();
         self.getConfig()
             .useGlobalGuards(
@@ -1174,8 +1447,9 @@ impl NestApplication {
             )
             .expect("typed enhancer registration");
         self.inspectDirectEnhancers("guard", count);
+        self
     }
-    pub fn useGlobalPipes(&self, pipes: Vec<crate::pipes::pipes_consumer::PipeTransform>) {
+    pub fn useGlobalPipes(&self, pipes: Vec<crate::pipes::pipes_consumer::PipeTransform>) -> &Self {
         let count = pipes.len();
         self.getConfig()
             .useGlobalPipes(
@@ -1189,11 +1463,12 @@ impl NestApplication {
             )
             .expect("typed enhancer registration");
         self.inspectDirectEnhancers("pipe", count);
+        self
     }
     pub fn useGlobalInterceptors(
         &self,
         interceptors: Vec<crate::interceptors::interceptors_consumer::NestInterceptor>,
-    ) {
+    ) -> &Self {
         let count = interceptors.len();
         self.getConfig()
             .useGlobalInterceptors(
@@ -1207,13 +1482,15 @@ impl NestApplication {
             )
             .expect("typed enhancer registration");
         self.inspectDirectEnhancers("interceptor", count);
+        self
     }
     pub fn useGlobalFilters(
         &self,
         filters: Vec<
             crate::router::interfaces::exceptions_filter_interface::ExceptionFilterMetadata,
         >,
-    ) {
+    ) -> &Self {
+        let count = filters.len();
         let values: Vec<crate::injector::instance_wrapper::Instance> = filters
             .into_iter()
             .map(|g| {
@@ -1222,16 +1499,10 @@ impl NestApplication {
             .collect();
         let config = self.getConfig();
         config
-            .useGlobalFilters(values.clone())
+            .useGlobalFilters(values)
             .expect("typed enhancer registration");
-        let registered = config.getGlobalFilters();
-        self.inspectDirectEnhancers(
-            "filter",
-            values
-                .iter()
-                .filter(|value| registered.iter().any(|v| Arc::ptr_eq(v, value)))
-                .count(),
-        );
+        self.inspectDirectEnhancers("filter", count);
+        self
     }
     pub fn useGlobalSelectedFilters(
         &self,
@@ -1288,7 +1559,11 @@ impl NestApplication {
         let head = request.method == "HEAD";
         let response = RouterExecutionContext::emptyResponse();
         let hooks = self.hooks.snapshot();
-        let versioning = self.getConfig().getVersioning();
+        if let Err(error) = self.adapter.prepareRequest(&mut request) {
+            return self.finishDispatchError(HttpError::new(400, error), Arc::new(request),
+                &response, head, &hooks).await;
+        }
+        let versioning = self.getConfig().getVersioningOptions();
         if let Err(error) =
             crate::middleware::utils::prepareRequestedVersions(&mut request, versioning.as_ref())
         {
@@ -1306,7 +1581,8 @@ impl NestApplication {
             let (boundary, snapshot) = {
                 let state = self.routerState.lock().unwrap();
                 (
-                    state.parserBoundary.unwrap_or(0),
+                    request.extensions.get::<crate::adapters::body_parser::ParserBoundary>()
+                        .map_or_else(|| state.parserBoundary.unwrap_or(0), |mount| mount.0),
                     self.middleware.snapshot(),
                 )
             };
@@ -1357,7 +1633,10 @@ impl NestApplication {
         }
         let (route_table, middleware_snapshot) = {
             let _state = self.routerState.lock().unwrap();
-            (self.routes.getRoutes(), self.middleware.snapshot())
+            let routes = self.routes.getRoutes();
+            let mut snapshot = self.middleware.snapshot();
+            snapshot.served = Some(routes.clone());
+            (routes, snapshot)
         };
         let selection =
             self.routes
@@ -1381,7 +1660,6 @@ impl NestApplication {
             let res = response.clone();
             let route = route.clone();
             let routes = self.routes.clone();
-            let route_hook = hooks.route.clone();
             let active = active.clone();
             let versioning = versioning.clone();
             Arc::new(move || {
@@ -1391,7 +1669,6 @@ impl NestApplication {
                 let mut route = route.clone();
                 let routes = routes.clone();
                 let context = context.clone();
-                let route_hook = route_hook.clone();
                 let active = active.clone();
                 let route_table = route_table.clone();
                 let versioning = versioning.clone();
@@ -1407,9 +1684,9 @@ impl NestApplication {
                         let Some(selected) = route else {
                             return routes.invokeNotFound(req, res).await;
                         };
-                        if let Some(hook) = &route_hook {
+                        if let Some(hook) = &selected.routeHook {
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                hook(&req.method, &selected.path)
+                                hook(&selected.method, selected.rawPath.as_deref().unwrap_or(&selected.path))
                             }))
                             .map_err(|_| {
                                 HttpError::Unknown("route trigger hook panicked".into())
@@ -1550,6 +1827,19 @@ impl NestApplication {
                 .container()
                 .logger()
                 .log("Response prepared hook panicked");
+        }
+        if let Some(hook) = &hooks.finish {
+            if let Some(slot) = request.extensions
+                .get::<std::sync::Weak<crate::adapters::http_server::WireFinish>>()
+                .and_then(|slot| slot.upgrade()) {
+                let snapshot = request.clone();
+                let mut result = result.clone();
+                result.ended = true;
+                let hook = hook.clone();
+                *slot.0.lock().unwrap() = Some(Box::new(move || hook(&snapshot, &result)));
+            } else if result.ended {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(request, &result)));
+            }
         }
         Ok(result)
     }

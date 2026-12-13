@@ -11,4 +11,5 @@ pub use configurable_module_builder::{
 };
 pub use interfaces::{
     ConfigurableModuleAsyncOptions, ConfigurableModuleClass, ConfigurableModuleHost,
+    ConfigurableModuleTypes, ModuleOptionsFactory,
 };

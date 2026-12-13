@@ -9,6 +9,9 @@ pub struct ParseFloatPipe {
     options: ParseFloatPipeOptions,
 }
 impl ParseFloatPipe {
+    pub fn isNumeric(&self, value: &HttpValue) -> bool {
+        parseFinite(value).is_some()
+    }
     pub fn new(options: ParseFloatPipeOptions) -> Self {
         Self { options }
     }
@@ -24,6 +27,8 @@ impl ParseFloatPipe {
 pub(super) fn parseFinite(value: &HttpValue) -> Option<f64> {
     let number = match value {
         HttpValue::String(text) => text.parse().ok()?,
+        // Nest returns parseFloat(String(value)), normalizing numeric -0.
+        HttpValue::Number(value) if *value == 0.0 => 0.0,
         HttpValue::Number(value) => *value,
         HttpValue::Integer(value) => *value as f64,
         HttpValue::Unsigned(value) => *value as f64,

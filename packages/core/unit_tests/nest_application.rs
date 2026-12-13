@@ -127,6 +127,7 @@ fn pipeline_order_status_and_params() {
         kind: RouteParamtypes::Param,
         data: Some("id".into()),
         metatype: None,
+        schema: None,
         pipes: vec![],
     });
     metadata.headers.push(CustomHeader {
@@ -563,15 +564,17 @@ fn panic_in_user_enhancers_and_handlers_returns_redacted_http_error() {
                 kind: RouteParamtypes::Param,
                 data: Some("id".into()),
                 metatype: None,
+                schema: None,
                 pipes: vec![],
             });
             app.useGlobalPipes(vec![Arc::new(|_, _| panic!("private pipe details"))]);
         }
         if phase == "middleware" {
             let mut b = MiddlewareBuilder::default();
-            b.apply(vec![Arc::new(|_, _, _| {
+            let failing: Middleware = Arc::new(|_, _, _| {
                 Box::pin(async { panic!("private middleware details") })
-            })])
+            });
+            b.apply(vec![failing])
             .forRoutes(vec![RouteInfo::new("/panic", None)])
             .unwrap();
             app.registerMiddleware("root", b.build());

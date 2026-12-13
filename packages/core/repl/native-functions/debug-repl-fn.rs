@@ -4,10 +4,10 @@ use super::super::{
     repl_interfaces::*,
 };
 use crate::injector::instance_wrapper::InjectionToken;
-use std::collections::BTreeMap;
+use indexmap::IndexMap;
 pub struct DebugReplFn;
 impl DebugReplFn {
-    fn printCollection(title: &str, entries: &BTreeMap<String, InjectionToken>, out: &mut String) {
+    fn printCollection(title: &str, entries: &IndexMap<String, InjectionToken>, out: &mut String) {
         if !entries.is_empty() {
             out.push_str(&format!(" - {title}:\n"));
             for name in entries.keys() {

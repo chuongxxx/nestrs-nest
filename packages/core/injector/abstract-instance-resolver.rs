@@ -69,7 +69,7 @@ impl AbstractInstanceResolver {
         {
             return Err("instance provider was detached or replaced".into());
         }
-        let (owner, wrapper) = self.injector.getAliasedWrapper(owner, &link.wrapperRef)?;
+        let (owner, wrapper) = self.injector.require_alias_target(owner, &link.wrapperRef)?;
         self.ensure_module(&owner)?;
         if wrapper.isDetached() {
             return Err("instance provider was detached".into());
@@ -92,6 +92,14 @@ impl AbstractInstanceResolver {
         } else {
             wrapper.scope()
         })
+    }
+    pub fn get(
+        &self,
+        token: &InjectionToken,
+        module_id: Option<&str>,
+        each: bool,
+    ) -> Result<InstanceResult, String> {
+        self.find(token, module_id, each)
     }
     pub fn find(
         &self,
@@ -138,10 +146,18 @@ impl AbstractInstanceResolver {
         self.ensure_module(contextModule)?;
         let pluck = |link: InstanceLink| async move {
             let (owner, wrapper) = self.canonical(&link)?;
-            let value = self
-                .injector
-                .loadPerContext(&wrapper, &owner, context)
-                .await?;
+            self.injector.prepare(&owner, &wrapper)?;
+            // A static provider resolved through ModuleRef must not rerun
+            // its request-scoped enhancers for each lookup.
+            let value = if wrapper.isDependencyTreeStatic() && !wrapper.isTransient() {
+                if self.container.contextOptions().preview && !owner.initOnPreview() {
+                    self.injector.read_static_instance(&wrapper)?
+                } else {
+                    self.injector.load_prepared(&wrapper, &owner, &super::constants::STATIC_CONTEXT, None).await?
+                }
+            } else {
+                self.injector.loadPerContext(&wrapper, &owner, context).await?
+            };
             self.ensure_module(&owner)?;
             // Revalidate the original link as well (including alias removal).
             let (current_owner, current) = self.canonical(&link)?;

@@ -1,6 +1,6 @@
 [package]
 name = "nestrs-platform-hyper"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT"
@@ -15,9 +15,15 @@ path = "index.rs"
 tls = ["dep:tokio-rustls"]
 
 [dependencies]
-nest-core = { package = "nestrs-nest", path = "../core", version = "0.2.0" }
+tokio = { version = "1.47.1", features = ["rt"] }
+ipnet = "2"
+bytes = "1"
+hyper = "1"
+http-body-util = "0.1"
+nest-core = { package = "nestrs-nest", path = "../core", version = "0.2.2" }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
 
 [dev-dependencies]
+serde_json = "1"
 rcgen = "0.14"
 tokio = { version = "1.47.1", features = ["rt-multi-thread", "io-util", "net", "macros", "time"] }

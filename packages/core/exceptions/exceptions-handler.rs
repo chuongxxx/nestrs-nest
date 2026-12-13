@@ -9,13 +9,20 @@ use std::sync::Arc;
 pub struct ExceptionsHandler {
     base: BaseExceptionFilter,
     filters: Vec<SelectedExceptionFilter>,
+    trust_filter_result: bool,
 }
 impl ExceptionsHandler {
     pub fn new(adapter: Arc<dyn AbstractHttpAdapter>) -> Self {
         Self {
             base: BaseExceptionFilter::new(adapter),
             filters: vec![],
+            trust_filter_result: true,
         }
+    }
+    /// Explicit fallback for embedded handlers that require immediate commitment.
+    pub fn requireCommittedResponse(mut self) -> Self {
+        self.trust_filter_result = false;
+        self
     }
     pub fn withLogger(mut self, logger: crate::errors::exception_handler::LogSink) -> Self {
         self.base = self.base.withLogger(logger);
@@ -55,13 +62,14 @@ impl ExceptionsHandler {
             .await
             {
                 Ok(Ok(handled)) => handled,
+                Ok(Err(failure)) if self.trust_filter_result => return Err(failure),
                 Ok(Err(failure)) | Err(failure) => {
                     self.base
                         .handleUnknownError(&HttpError::Unknown(failure), &response)?;
                     return Ok(true);
                 }
             };
-            if self.isLeftUnanswered(handled, &response) {
+            if self.isLeftUnanswered(handled, &response)? {
                 self.answerLeftException(&errorForFallback, &response)?;
             }
             Ok(true)
@@ -69,10 +77,12 @@ impl ExceptionsHandler {
             Ok(false)
         }
     }
-    fn isLeftUnanswered(&self, _handled: bool, response: &ResponseRef) -> bool {
-        // A callback reporting success without committing a response must not
-        // strand a native request. Only the adapter can attest commitment.
-        !self.base.applicationRef.isHeadersSent(response)
+    fn isLeftUnanswered(&self, handled: bool, response: &ResponseRef) -> Result<bool, String> {
+        if self.trust_filter_result && handled {
+            return Ok(false);
+        }
+        // A foreign result needs fallback only while headers remain unsent.
+        Ok(!self.base.adapter()?.isHeadersSent(response))
     }
     fn answerLeftException(&self, error: &HttpError, response: &ResponseRef) -> Result<(), String> {
         match self.base.catch(error, response) {

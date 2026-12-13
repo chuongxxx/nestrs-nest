@@ -137,7 +137,10 @@ fn custom_version_extraction_is_frozen_per_request_and_exclusions_are_conservati
                 let mut request = HttpRequest::new("POST", "/hook");
                 prepareRequestedVersions(&mut request, Some(options)).unwrap();
                 for _ in 0..20 {
-                    assert_eq!(getRequestedVersions(&request, options).unwrap(), ["3", "2"]);
+                    assert_eq!(
+                        getRequestedVersions(&request, options).unwrap(),
+                        ["3", "2", "3"]
+                    );
                     assert!(!isMiddlewareRouteExcludedWithVersion(
                         exclusions,
                         &request,
@@ -154,4 +157,151 @@ fn custom_version_extraction_is_frozen_per_request_and_exclusions_are_conservati
         }
     });
     assert_eq!(calls.load(Ordering::SeqCst), 8);
+}
+
+#[test]
+fn escaped_nested_and_encoded_exclusions_match_the_raw_adapter() {
+    use crate::middleware::utils::isMiddlewareRouteExcludedRaw;
+    let rows: Vec<(String, Option<String>, Option<bool>)> =
+        serde_json::from_str(include_str!("middleware-patterns-v12.6.3.json")).unwrap();
+    assert_eq!(rows.len(), 183);
+    for (path, url, want) in rows {
+        let rule = compileExcludedPath(RouteInfo::new(&path, Some("GET")));
+        assert_eq!(rule.is_ok(), want.is_some(), "{path}");
+        assert_eq!(
+            crate::middleware::route_info_path_extractor::isMountable(&path),
+            want.is_some(),
+            "{path}"
+        );
+        if let (Some(url), Some(want)) = (url, want) {
+            let rule =
+                rule.unwrap()
+                    .withMatchingOptions(crate::adapters::HttpRouteMatchingOptions {
+                        caseSensitive: false,
+                        caseSensitiveParamSuffix: true,
+                        ..Default::default()
+                    });
+            assert_eq!(
+                isMiddlewareRouteExcludedRaw(&[rule], &HttpRequest::new("GET", &url), None, &[]),
+                want,
+                "{path} {url}"
+            );
+        }
+    }
+}
+
+#[test]
+fn method_case_and_trailing_slash_matrix_matches_nest() {
+    type Row = (bool, bool, String, String, String, bool);
+    let rows: Vec<Row> =
+        serde_json::from_str(include_str!("middleware-match-v12.6.3.json")).unwrap();
+    assert_eq!(rows.len(), 540);
+    let mut differences = vec![];
+    for (sensitive, ignore, path, method, url, expected) in rows {
+        let rule = compileExcludedPath(RouteInfo::new(&path, Some("GET")))
+            .unwrap()
+            .withCaseSensitivity(sensitive)
+            .withPathOptions(crate::adapters::HttpSecurityRouteMatchingOptions {
+                ignoreTrailingSlash: ignore,
+                maxParamLength: None,
+            });
+        let actual = isMiddlewareRouteExcluded(&[rule], &HttpRequest::new(&method, &url)).unwrap();
+        if actual != expected {
+            differences.push((sensitive, ignore, path, method, url, expected));
+        }
+    }
+    assert!(differences.is_empty(), "{differences:?}");
+}
+
+#[test]
+fn tokens_and_typed_middleware_metadata_survive_wrapping() {
+    use crate::middleware::{Middleware, MiddlewareEntry};
+    use std::sync::Arc;
+    let callback: Middleware = Arc::new(|_, _, next| next());
+    let entry = MiddlewareEntry::from(callback);
+    assert!(!entry.isMiddlewareClass());
+    let MiddlewareEntry::Bound { name, .. } = entry else {
+        panic!("missing token")
+    };
+    assert_eq!(name.len(), 21);
+    assert_ne!(name, assignToken(None));
+    assert_eq!(assignToken(Some("Logger")), "Logger");
+    let metadata = [None, Some("use"), Some("r#use"), Some("other")].map(|method| {
+        nest_common::NativeMetadataEntry {
+            key: "key".into(),
+            method: method.map(str::to_owned),
+            value: nest_common::MetadataValue::String("value".into()),
+        }
+    });
+    let callback: Middleware = Arc::new(|_, _, next| next());
+    let annotated = MiddlewareEntry::from(callback).withMetadata(&metadata);
+    let MiddlewareEntry::Bound {
+        metadata: values, ..
+    } = annotated
+    else {
+        panic!("missing bound metadata")
+    };
+    assert_eq!(values.len(), 3);
+    let copied = copyMetadata(&metadata);
+    assert_eq!(copied.len(), 3);
+    assert!(copied.iter().all(|m| m.method.as_deref() != Some("other")));
+}
+
+#[test]
+fn standalone_exclusions_and_adapter_case_override() {
+    let rules = mapToExcludeRoute(vec![RouteInfo::new("Files/:id/", Some("GET"))]).unwrap();
+    let req = HttpRequest::new("GET", "/files/7/");
+    assert!(isMiddlewareRouteExcluded(&rules, &req).unwrap());
+    let strict = rules[0].clone().withCaseSensitivity(true);
+    assert!(!isMiddlewareRouteExcluded(&[strict], &req).unwrap());
+    assert!(!rules[0].matchesSecurityExclusion("/files/7", "GET", None));
+}
+#[test]
+fn parameterized_string_mounts_cover_only_segment_descendants() {
+    let bare = CompiledRoute::new(RouteInfo::new("/users/:id/files", None)).unwrap();
+    let exact = CompiledRoute::new(RouteInfo::new("/users/:id/files", Some("ALL"))).unwrap();
+    let path = HttpRequest::new("GET", "/users/17/files/a.png?x=1");
+    assert!(bare.matchesMount(&path).unwrap());
+    assert!(!exact.matchesMount(&path).unwrap());
+    assert!(
+        !bare
+            .matchesMount(&HttpRequest::new("GET", "/users/17/filesMore/a"))
+            .unwrap()
+    );
+}
+
+#[test]
+fn competing_served_pattern_requires_exact_slash_exclusion() {
+    use crate::router::{
+        interfaces::resolved_route_interface::ResolvedRoute,
+        router_execution_context::HandlerMetadata,
+    };
+    use std::sync::Arc;
+    let handler = HandlerMetadata::new(
+        "find",
+        Arc::new(|_, _, _, _| {
+            Box::pin(async { Ok(Arc::new(()) as crate::injector::instance_wrapper::Instance) })
+        }),
+    );
+    let served = ResolvedRoute::new("GET", "/cats/{*rest}", handler).unwrap();
+    let req = HttpRequest::new("GET", "/cats/");
+    let rules = mapToExcludeRoute(vec![RouteInfo::new("/cats", Some("GET"))]).unwrap();
+    assert!(isMiddlewareRouteExcludedForRoutes(&rules, &req, None, &[]));
+    assert!(!isMiddlewareRouteExcludedForRoutes(
+        &rules,
+        &req,
+        None,
+        &[served.clone()]
+    ));
+    let both = mapToExcludeRoute(vec![
+        RouteInfo::new("/cats", Some("GET")),
+        RouteInfo::new("/cats/{*rest}", Some("GET")),
+    ])
+    .unwrap();
+    assert!(isMiddlewareRouteExcludedForRoutes(
+        &both,
+        &req,
+        None,
+        &[served]
+    ));
 }

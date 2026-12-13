@@ -1,7 +1,14 @@
 use crate::HttpValue;
 
+pub fn isJsWhitespace(c: char) -> bool {
+    (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
+}
+
 pub fn isObject(value: &HttpValue) -> bool {
-    matches!(value, HttpValue::Object(_) | HttpValue::Array(_))
+    matches!(
+        value,
+        HttpValue::Object(_) | HttpValue::Array(_) | HttpValue::Bytes(_)
+    )
 }
 pub fn isPlainObject(value: &HttpValue) -> bool {
     matches!(value, HttpValue::Object(_))
@@ -25,37 +32,54 @@ pub fn isConstructor(value: &str) -> bool {
     value == "constructor"
 }
 pub fn isEmpty(value: &HttpValue) -> bool {
-    match value {
-        HttpValue::Null => true,
-        HttpValue::String(value) => value.is_empty(),
-        HttpValue::Array(value) => value.is_empty(),
-        HttpValue::Object(value) => value.is_empty(),
-        HttpValue::Bytes(value) => value.is_empty(),
-        _ => false,
-    }
+    matches!(value, HttpValue::Null) || isEmptyArray(value)
 }
 pub fn isEmptyArray(value: &HttpValue) -> bool {
     matches!(value, HttpValue::Array(values) if values.is_empty())
 }
 pub fn addLeadingSlash(path: &str) -> String {
-    if path.is_empty() || path.starts_with('/') {
+    if path.is_empty() || path.starts_with('/') || path.starts_with("{/") {
         path.to_owned()
     } else {
         format!("/{path}")
     }
 }
 pub fn normalizePath(path: &str) -> String {
-    let mut normalized = String::new();
-    for segment in path.split('/').filter(|segment| !segment.is_empty()) {
-        normalized.push('/');
-        normalized.push_str(segment);
+    let mut normalized = String::from("/");
+    for ch in path.trim_end_matches('/').chars() {
+        if ch != '/' || !normalized.ends_with('/') {
+            normalized.push(ch);
+        }
     }
-    if normalized.is_empty() {
-        "/".into()
-    } else {
-        normalized
+    if path.starts_with("{/") {
+        normalized.remove(0);
     }
+    normalized
 }
 pub fn stripEndSlash(path: &str) -> &str {
     path.strip_suffix('/').unwrap_or(path)
+}
+
+/// Rust classifies erased callbacks by their published contract. An
+/// arbitrary closure must be coerced to its callback type before erasure.
+pub fn isFunction(value: &crate::Instance) -> bool {
+    use crate::contracts::{
+        guard::Guard,
+        instance::ProviderFactory,
+        interceptor::NestInterceptor,
+        middleware::{Middleware, MiddlewareNext},
+        parameter_decorator::CustomParamFactory,
+        pipe::PipeTransform,
+    };
+    value.is::<ProviderFactory>()
+        || value.is::<PipeTransform>()
+        || value.is::<Guard>()
+        || value.is::<Middleware>()
+        || value.is::<MiddlewareNext>()
+        || value.is::<CustomParamFactory>()
+        || value.is::<NestInterceptor>()
+        || value.is::<crate::CallHandler>()
+}
+pub fn isSymbol(token: &crate::InjectionToken) -> bool {
+    matches!(token, crate::InjectionToken::Symbol(_))
 }

@@ -2,7 +2,7 @@
 pub mod http_exception;
 #[path = "intrinsic.exception.rs"]
 pub mod intrinsic_exception;
-pub use http_exception::{HttpException, HttpExceptionOptions, HttpExceptionResponse};
+pub use http_exception::{DescriptionAndOptions, HttpException, HttpExceptionOptions, HttpExceptionResponse};
 pub use intrinsic_exception::IntrinsicException;
 #[path = "bad-gateway.exception.rs"]
 pub mod bad_gateway_exception;

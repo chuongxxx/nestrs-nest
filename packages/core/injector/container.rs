@@ -30,15 +30,55 @@ use std::{
 /// The callback may return an instrumented instance of the same concrete Rust type.
 /// Errors, panics and incompatible types fall back to the original instance.
 pub type InstanceDecorator = Arc<dyn Fn(Instance) -> Result<Instance, String> + Send + Sync>;
+/// A fully initialized shell can be shared before its dependencies resolve.
+/// The finalizer transfers constructor state into that exact allocation.
+#[derive(Clone)]
+pub struct PrototypePlan {
+    pub(crate) allocate: Arc<dyn Fn() -> Instance + Send + Sync>,
+    pub(crate) initialize: Arc<dyn Fn(&Instance, &Instance) -> Result<(), String> + Send + Sync>,
+}
 #[derive(Clone, Default)]
 pub struct ContextOptions {
     pub preview: bool,
     pub snapshot: bool,
     pub deepHash: bool,
     pub instanceDecorator: Option<InstanceDecorator>,
+    pub prototypes: HashMap<std::any::TypeId, PrototypePlan>,
     pub logger: crate::nest_application_context::LoggerOptions,
 }
 impl ContextOptions {
+    pub fn withPrototype<T: Send + Sync + 'static>(
+        mut self,
+        allocate: impl Fn() -> T + Send + Sync + 'static,
+        initialize: impl Fn(&T, &T) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Self {
+        self.prototypes.insert(std::any::TypeId::of::<T>(), PrototypePlan {
+            allocate: Arc::new(move || Arc::new(allocate())),
+            initialize: Arc::new(move |shell, constructed| {
+                let shell = shell.downcast_ref::<T>().ok_or("prototype type mismatch")?;
+                let value = constructed.downcast_ref::<T>().ok_or("constructor type mismatch")?;
+                initialize(shell, value)
+            }),
+        });
+        self
+    }
+    /// Wrap any implementation of a shared interface, including Arc<dyn Trait>
+    /// stored as an Instance. Other providers pass through unchanged.
+    pub fn withContractDecorator<T: ?Sized + Send + Sync + 'static>(
+        mut self,
+        decorate: impl Fn(Arc<T>) -> Result<Arc<T>, String> + Send + Sync + 'static,
+    ) -> Self {
+        let previous = self.instanceDecorator.take();
+        self.instanceDecorator = Some(Arc::new(move |value| {
+            let value = match &previous {
+                Some(previous) => previous(value)?,
+                None => value,
+            };
+            let Some(contract) = value.downcast_ref::<Arc<T>>() else { return Ok(value) };
+            Ok(Arc::new(decorate(contract.clone())?) as Instance)
+        }));
+        self
+    }
     pub fn withInstanceDecorator(mut self, decorator: InstanceDecorator) -> Self {
         self.instanceDecorator = Some(decorator);
         self
@@ -316,6 +356,7 @@ impl Drop for ConfigurationSavepoint<'_> {
 }
 
 pub struct NestContainer {
+    pub(crate) warnedMiddlewareFilters: std::sync::Mutex<std::collections::HashSet<std::any::TypeId>>,
     modules: Arc<ModulesContainer>,
     serializedGraph: Arc<crate::inspector::SerializedGraph>,
     globalModules: RwLock<Vec<Arc<Module>>>,
@@ -326,7 +367,7 @@ pub struct NestContainer {
     contextOptions: ContextOptions,
     logger: crate::nest_application_context::ApplicationLogger,
     moduleCompiler: Arc<ModuleCompiler>,
-    internalCoreModule: RwLock<Option<Arc<Module>>>,
+    internalCoreModule: Arc<RwLock<Option<Arc<Module>>>>,
     // Protect publication/removal; no user code or await while held.
     mutation: Mutex<()>,
     metadata_owners: RwLock<HashMap<String, std::sync::Weak<Module>>>,
@@ -336,6 +377,7 @@ pub struct NestContainer {
     configuration_gate: tokio::sync::Mutex<()>,
     // All LazyModuleLoader handles for this container share the same publication gate.
     lazy_load_gate: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) lazy_flights: super::lazy_module_loader::lazy_module_loader::Flights,
 }
 impl Default for NestContainer {
     fn default() -> Self {
@@ -355,23 +397,26 @@ impl NestContainer {
                 },
             ))
         };
+        let modules = Arc::new(ModulesContainer::new());
         Self {
-            modules: Arc::new(ModulesContainer::new()),
+            internalCoreModule: modules.internal_core.clone(),
+            modules,
             serializedGraph: Arc::new(crate::inspector::SerializedGraph::new()),
             globalModules: RwLock::new(Vec::new()),
             metadata: RwLock::new(HashMap::new()),
             dynamicModulesMetadata: RwLock::new(HashMap::new()),
             internalProvidersStorage: InternalProvidersStorage::new(),
             applicationConfig: config.unwrap_or_default(),
+            warnedMiddlewareFilters: Default::default(),
             logger: crate::nest_application_context::ApplicationLogger::new(&options.logger),
             contextOptions: options,
             moduleCompiler: Arc::new(ModuleCompiler::new(factory)),
-            internalCoreModule: RwLock::new(None),
             mutation: Mutex::new(()),
             metadata_owners: RwLock::new(HashMap::new()),
             configuration_retired: Mutex::new(None),
             configuration_gate: tokio::sync::Mutex::new(()),
             lazy_load_gate: Arc::new(tokio::sync::Mutex::new(())),
+            lazy_flights: Default::default(),
         }
     }
     fn graph_key(&self) -> usize {
@@ -379,6 +424,9 @@ impl NestContainer {
     }
     pub(crate) fn owns_graph_transaction(&self) -> bool {
         in_graph_transaction(self.graph_key())
+    }
+    pub(crate) fn canDetachGraphRead(&self) -> bool {
+        !internal_graph_read(self.graph_key())
     }
     fn graph_write_lease(&self) -> Result<GraphWriteLease, String> {
         GraphWriteLease::acquire(&self.modules.graph_state)
@@ -696,6 +744,7 @@ impl NestContainer {
         // Arbitrary resolver errors still propagate unmodified.
         let resolved;
         let definition = if let ModuleDefinition::Forward(reference) = definition {
+            reference.await_import().await?;
             resolved = self
                 .moduleCompiler
                 .try_resolve_forward_reference(reference)?
@@ -729,13 +778,14 @@ impl NestContainer {
         Box::pin(self.graph_configuration_transaction(async move {
             let factory = self.compile_module(definition, scope).await?;
             let dynamic = factory.dynamicMetadata.clone();
-            let result = self.setModule(factory, false);
+            let result = self.setModule(factory, false, true);
             if result.inserted {
                 inserted.push(result.moduleRef.clone());
                 let mut child_scope = scope.to_vec();
                 child_scope.push(result.moduleRef.name().to_owned());
                 self.register_dynamic_imports(dynamic.as_deref(), &child_scope, inserted)
                     .await?;
+                if result.moduleRef.isGlobal() { self.try_add_global_module(result.moduleRef.clone())?; }
             }
             Ok(result)
         }))
@@ -747,7 +797,7 @@ impl NestContainer {
         definition: &ModuleDefinition,
     ) -> Result<AddModuleResult, String> {
         self.graph_configuration_transaction(async {
-            Ok(self.setModule(self.compile_module(Some(definition), &[]).await?, false))
+            Ok(self.setModule(self.compile_module(Some(definition), &[]).await?, false, false))
         })
         .await
     }
@@ -783,12 +833,13 @@ impl NestContainer {
             let mut factory = self.compile_module(new, scope).await?;
             factory.token = old.token;
             let dynamic = factory.dynamicMetadata.clone();
-            let result = self.setModule(factory, true);
+            let result = self.setModule(factory, true, true);
             inserted.push(result.moduleRef.clone());
             let mut child_scope = scope.to_vec();
             child_scope.push(result.moduleRef.name().to_owned());
             self.register_dynamic_imports(dynamic.as_deref(), &child_scope, inserted)
                 .await?;
+            if result.moduleRef.isGlobal() { self.try_add_global_module(result.moduleRef.clone())?; }
             Ok(result)
         })
         .await
@@ -802,11 +853,11 @@ impl NestContainer {
             let token = self.compile_module(Some(old), &[]).await?.token;
             let mut factory = self.compile_module(Some(new), &[]).await?;
             factory.token = token;
-            Ok(self.setModule(factory, true))
+            Ok(self.setModule(factory, true, false))
         })
         .await
     }
-    fn setModule(&self, factory: ModuleFactory, replace: bool) -> AddModuleResult {
+    fn setModule(&self, factory: ModuleFactory, replace: bool, defer_global: bool) -> AddModuleResult {
         self.reconcileMetadataIndexes()
             .expect("registration owns graph writer");
         let _lock = self.mutation.lock().unwrap();
@@ -865,7 +916,9 @@ impl NestContainer {
         if self.isGlobalModule(&factory.metadata) {
             moduleRef.set_isGlobal(true);
             moduleRef.set_distance(usize::MAX);
-            self.addGlobalModule(moduleRef.clone());
+            if !defer_global {
+                self.addGlobalModule(moduleRef.clone());
+            }
         }
         self.metadata_owners
             .write()
@@ -978,20 +1031,37 @@ impl NestContainer {
         inserted: &mut Vec<Arc<Module>>,
     ) -> Result<Vec<AddModuleResult>, String> {
         self.graph_configuration_transaction(async {
+            ModuleDefinition::settle_imports(definitions).await;
             // Deterministic depth-first publication, all-settled error semantics.
             // Explicit frames avoid recursively polling a deep dynamic import graph.
+            // Exit frames publish globals only after their descendants.
+            // Keep the error count at entry so a failed subtree cannot
+            // publish its parent, while successful siblings can still finish.
+            enum Frame {
+                Enter(ModuleDefinition, Vec<String>, bool),
+                Exit(Arc<Module>, usize),
+            }
+            let mut failures = 0usize;
             let mut pending: Vec<_> = definitions
                 .iter()
                 .rev()
                 .cloned()
-                .map(|definition| (definition, scope.to_vec(), true))
+                .map(|definition| Frame::Enter(definition, scope.to_vec(), true))
                 .collect();
             let mut results = Vec::with_capacity(definitions.len());
             let mut first_error = None;
-            while let Some((definition, scope, top_level)) = pending.pop() {
+            while let Some(frame) = pending.pop() {
+                let (definition, scope, top_level) = match frame {
+                    Frame::Enter(d, s, top) => (d, s, top),
+                    Frame::Exit(module, before) => {
+                        if failures == before { self.try_add_global_module(module)?; }
+                        continue;
+                    }
+                };
                 let factory = match self.compile_module(Some(&definition), &scope).await {
                     Ok(factory) => factory,
                     Err(error) => {
+                        failures += 1;
                         if first_error.is_none() {
                             first_error = Some(error);
                         }
@@ -999,10 +1069,14 @@ impl NestContainer {
                     }
                 };
                 let dynamic = factory.dynamicMetadata.clone();
-                let result = self.setModule(factory, false);
+                let result = self.setModule(factory, false, true);
                 if result.inserted {
                     inserted.push(result.moduleRef.clone());
+                    if result.moduleRef.isGlobal() {
+                        pending.push(Frame::Exit(result.moduleRef.clone(), failures));
+                    }
                     if let Some(metadata) = dynamic {
+                        ModuleDefinition::settle_imports(&metadata.imports).await;
                         let mut child_scope = scope;
                         child_scope.push(result.moduleRef.name().to_owned());
                         pending.extend(
@@ -1011,7 +1085,7 @@ impl NestContainer {
                                 .iter()
                                 .rev()
                                 .cloned()
-                                .map(|definition| (definition, child_scope.clone(), false)),
+                                .map(|definition| Frame::Enter(definition, child_scope.clone(), false)),
                         );
                     }
                 }
@@ -1087,7 +1161,13 @@ impl NestContainer {
             .into()
             .ok_or_else(|| self.circular_dependency(self.modules.get(token).as_deref()))?;
         let module = self.require_module(token)?;
-        let wrapper = module.addProviderWithSubtype(provider.registration, subtype);
+        let mut registration = provider.registration;
+        if let Some(entry) = provider.metadata.iter().rev().find(|item|
+            item.method.is_none() && item.key == nest_common::constants::ENTRY_PROVIDER_WATERMARK
+        ) {
+            registration.entry = matches!(entry.value, nest_common::MetadataValue::Bool(true));
+        }
+        let wrapper = module.addProviderWithSubtype(registration, subtype);
         let key = wrapper.token.clone();
         if let Some(constructor) = provider.constructor {
             wrapper.set_native_constructor(constructor);

@@ -98,7 +98,9 @@ impl HttpError {
     }
     pub fn status(&self) -> u16 {
         let s = match self {
-            Self::Exception { status, .. } | Self::Http { status, .. } => *status,
+            Self::Exception { status, .. } if (100..600).contains(status) => return *status,
+            Self::Exception { .. } => return 500,
+            Self::Http { status, .. } => *status,
             Self::Unknown(_) => 500,
             Self::Typed(error) => return error.response.status(),
         };

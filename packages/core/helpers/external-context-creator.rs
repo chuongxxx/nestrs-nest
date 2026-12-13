@@ -109,30 +109,30 @@ pub trait ExternalExceptionFilterClass:
 pub mod native_external_enhancers {
     use super::*;
     use crate::helpers::context_utils::{CanActivate, InterceptorClass, PipeTransformClass};
+    use crate::guards::guards_context_creator::GuardsContextCreator;
+    use crate::pipes::pipes_context_creator::PipesContextCreator;
+    use crate::interceptors::interceptors_context_creator::InterceptorsContextCreator;
     macro_rules! binding {
-        ($name:ident, $kind:ident, $result:ty, |$($arg:ident),*| $method:ident($($param:ident),*)) => {
+        ($name:ident, $creator:ident, $get:ident, $kind:ident, $result:ty, |$($arg:ident),*| $method:ident($($param:ident),*)) => {
             pub fn $name<T: $kind>(module: crate::ModuleRef, host: InjectionToken, context: ContextId) -> $result {
                 Arc::new(move |$($arg),*| {
                     let module = module.clone(); let host = host.clone(); let context = context.clone();
                     Box::pin(async move {
-                        module.resolveEnhancer(&InjectionToken::of::<T>(), &host, &context).await?
-                            .downcast::<T>().map_err(|_| "external enhancer type mismatch".to_owned())?
+                        $creator.$get::<T>(&module, &host, &context).await?
                             .$method($($param),*).await
                     })
                 })
             }
         }
     }
-    binding!(guard, CanActivate, Guard, |args| canActivate(args));
+    binding!(guard, GuardsContextCreator, getGuardInstance, CanActivate, Guard, |args| canActivate(args));
     binding!(
-        pipe,
-        PipeTransformClass,
+        pipe, PipesContextCreator, getPipeInstance, PipeTransformClass,
         PipeTransform,
         |value, metadata| transform(value, metadata)
     );
     binding!(
-        interceptor,
-        InterceptorClass,
+        interceptor, InterceptorsContextCreator, getInterceptorInstance, InterceptorClass,
         NestInterceptor,
         |args, next| intercept(args, next)
     );
@@ -210,18 +210,7 @@ impl ExternalContextCreator {
             .getModules()
             .entries()
             .into_iter()
-            .find(|(_, m)| {
-                m.providers()
-                    .into_iter()
-                    .chain(m.controllers())
-                    .chain(m.injectables())
-                    .chain(m.middlewares())
-                    .any(|(token, w)| {
-                        !w.isDetached()
-                            && (token == InjectionToken::Type(class)
-                                || w.class_ref() == Some(class))
-                    })
-            })
+            .find(|(_, m)| m.hasProvider(&InjectionToken::Type(class)))
             .map(|(k, _)| k)
             .unwrap_or_default())
     }
@@ -261,13 +250,7 @@ impl ExternalContextCreator {
         }
         let mut fallback = String::new();
         for (k, m) in modules {
-            for (_, w) in m
-                .providers()
-                .into_iter()
-                .chain(m.controllers())
-                .chain(m.injectables())
-                .chain(m.middlewares())
-            {
+            for (_, w) in m.providers() {
                 if matches(&w) {
                     if !w.isNotMetatype() {
                         return Ok(k);
@@ -365,12 +348,14 @@ impl ExternalContextCreator {
                     Some(definition.methodName.clone()),
                 );
                 let mut pending = FuturesUnordered::new();
+                let args = Arc::new(args);
                 for p in &metadata.params {
-                    let args = &args;
-                    let definition = &definition;
-                    let contextFactory = &contextFactory;
+                    let args = args.clone();
+                    let definition = definition.clone();
+                    let contextFactory = contextFactory.clone();
+                    let p = p.clone();
                     pending.push(async move {
-                        let value = Self::extractValue(p, definition, contextFactory, args).await?;
+                        let value = Self::extractValue(&p, &definition, &contextFactory, &args).await?;
                         let mut pipes = definition.enhancers.pipes.clone();
                         pipes.extend(p.pipes.clone());
                         let value = Self::getParamValue(
@@ -388,11 +373,19 @@ impl ExternalContextCreator {
                     });
                 }
                 while let Some(result) = pending.next().await {
-                    let (index, value) = result?;
-                    if value.is::<crate::RouteFailure>() {
-                        return Ok(value);
+                    match result {
+                        Ok((index, value)) if !value.is::<crate::RouteFailure>() => values[index] = value,
+                        failure => {
+                            // Like Promise.all, report the first failure without cancelling
+                            // independent parameters or calling the transport handler.
+                            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                                runtime.spawn(async move {
+                                    while pending.next().await.is_some() {}
+                                });
+                            }
+                            return failure.map(|(_, value)| value);
+                        }
                     }
-                    values[index] = value;
                 }
                 callback(values).await
             })
@@ -438,7 +431,7 @@ impl ExternalContextCreator {
         {
             Ok(())
         } else {
-            Err(HttpError::new(403, "Forbidden resource"))
+            Err(nest_common::ForbiddenException::new(crate::guards::FORBIDDEN_MESSAGE).into())
         }
     }
     pub fn create(
@@ -615,45 +608,19 @@ impl ExternalContextCreator {
                 .upgrade()
                 .ok_or("container dropped")?
                 .applicationConfig();
-            async fn resolve<T: Send + Sync + Clone + 'static>(
-                config: &crate::ApplicationConfig,
-                mut values: Vec<Instance>,
-                kind: K,
-                context: &ContextId,
-            ) -> Result<Vec<T>, String> {
-                if context != &*crate::injector::constants::STATIC_CONTEXT {
-                    for binding in config.getScopedApplicationEnhancers(kind) {
-                        values.push(binding.resolve(context).await?);
-                    }
-                }
-                values
-                    .into_iter()
-                    .map(|v| {
-                        v.downcast::<T>()
-                            .map(|v| (*v).clone())
-                            .map_err(|_| "invalid global external enhancer".into())
-                    })
-                    .collect()
-            }
+            use crate::guards::guards_context_creator::GuardsContextCreator;
+            use crate::pipes::pipes_context_creator::PipesContextCreator;
+            use crate::interceptors::interceptors_context_creator::InterceptorsContextCreator;
             if definition.options.guards {
-                let mut guards =
-                    resolve::<Guard>(&config, config.getGlobalGuards(), K::Guard, context).await?;
+                let mut guards = GuardsContextCreator.getGlobalMetadataInContext(&config, context, false).await?;
                 guards.append(&mut definition.enhancers.guards);
                 definition.enhancers.guards = guards;
             }
-            let mut pipes =
-                resolve::<PipeTransform>(&config, config.getGlobalPipes(), K::Pipe, context)
-                    .await?;
+            let mut pipes = PipesContextCreator.getGlobalMetadataInContext(&config, context, false).await?;
             pipes.append(&mut definition.enhancers.pipes);
             definition.enhancers.pipes = pipes;
             if definition.options.interceptors {
-                let mut interceptors = resolve::<NestInterceptor>(
-                    &config,
-                    config.getGlobalInterceptors(),
-                    K::Interceptor,
-                    context,
-                )
-                .await?;
+                let mut interceptors = InterceptorsContextCreator.getGlobalMetadataInContext(&config, context, false).await?;
                 interceptors.append(&mut definition.enhancers.interceptors);
                 definition.enhancers.interceptors = interceptors;
             }

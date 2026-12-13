@@ -3,6 +3,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 pub const HANDLER_METADATA_SYMBOL: &str = "handler_metadata:cache";
+pub trait HandlerObservableNotifier {
+    type Subscription;
+    fn subscribe(&self, listener: Arc<dyn Fn() + Send + Sync>) -> Self::Subscription;
+}
 /// A Rust class identity is TypeId, not a class name. This prevents collisions
 /// between equally named types in different modules. Values are shared immutably.
 pub struct HandlerMetadataStorage<TValue> {

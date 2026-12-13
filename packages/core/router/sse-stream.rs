@@ -20,12 +20,19 @@ impl ResultEventSource {
         if let Some(event) = value.downcast_ref::<MessageEvent>() {
             return Ok(event.clone());
         }
-        if let Some(data) = value.downcast_ref::<HttpValue>() {
+        let converted;
+        let data = if let Some(json) = value.downcast_ref::<serde_json::Value>() {
+            converted = nest_common::contracts::json_value::from_json(json.clone())?;
+            Some(&converted)
+        } else {
+            value.downcast_ref::<HttpValue>()
+        };
+        if let Some(data) = data {
             if let HttpValue::Object(fields) = data {
                 let text = |key| match fields.get(key) {
                     None | Some(HttpValue::Null) => Ok(None),
                     Some(HttpValue::String(value)) => Ok(Some(value.clone())),
-                    Some(value @ (HttpValue::Number(_) | HttpValue::Integer(_)))
+                    Some(value @ (HttpValue::Number(_) | HttpValue::Integer(_) | HttpValue::Unsigned(_)))
                         if matches!(key, "id" | "type") =>
                     {
                         json(value).map(Some)
@@ -37,6 +44,7 @@ impl ResultEventSource {
                     Some(HttpValue::Integer(value)) => {
                         Some(u64::try_from(*value).map_err(|_| "invalid SSE event retry")?)
                     }
+                    Some(HttpValue::Unsigned(value)) => Some(*value),
                     Some(HttpValue::Number(value))
                         if (0.0..u64::MAX as f64).contains(value) && value.fract() == 0.0 =>
                     {
@@ -63,7 +71,7 @@ impl ResultEventSource {
                 ..Default::default()
             });
         }
-        Err("SSE stream value must be a MessageEvent, String or HttpValue".into())
+        Err("SSE stream value must be a MessageEvent, String, JSON or HttpValue".into())
     }
     fn errorMessage(error: &crate::exceptions::base_exception_filter::HttpError) -> String {
         use crate::exceptions::base_exception_filter::HttpError;

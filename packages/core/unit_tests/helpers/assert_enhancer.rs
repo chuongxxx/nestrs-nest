@@ -27,3 +27,15 @@ fn invalid_filter_warns_and_is_not_treated_as_guard() {
     assert!(warning.contains("BadFilter"));
     assert!(warning.contains("catch"));
 }
+
+#[test]
+fn enhancer_diagnostics_preserve_class_scalar_and_json_shape() {
+    for (value, expected) in [
+        (Arc::new(45usize) as Instance, "45"),
+        (Arc::new(serde_json::json!([])), "an array"),
+        (Arc::new(serde_json::json!({})), "an object"),
+        (Arc::new(crate::injector::instance_wrapper::InjectionToken::of::<EnhancerKind>()), "class EnhancerKind"),
+    ] {
+        assert_eq!(describeEnhancer(&value), expected);
+    }
+}

@@ -174,6 +174,7 @@ fn absent_token_and_absent_module_return_unknown_element_exception() {
     let host = InstanceLinksHost::new(&registry);
     for (token, expected) in [
         (InjectionToken::named("missing"), "missing"),
+        (InjectionToken::of::<ModulesContainer>(), "ModulesContainer"),
         (token, "present"),
     ] {
         let result = host.get(
@@ -235,7 +236,7 @@ fn named_typed_and_symbol_tokens_are_not_conflated() {
     ) else {
         panic!("expected error")
     };
-    assert!(error.to_string().contains("value-3"));
+    assert!(error.to_string().contains("u64"));
     assert!(
         host.get(&InjectionToken::Symbol(78), Default::default())
             .is_err()

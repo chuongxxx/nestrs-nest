@@ -77,3 +77,33 @@ fn cancelled_barrier_waiter_releases_waker_and_does_not_cancel_other_waiters() {
     assert!(survivor.as_mut().poll(&mut context).is_ready());
     assert_eq!(Arc::strong_count(&counter), baseline);
 }
+
+#[test]
+fn all_barrier_waiters_are_notified_even_if_one_executor_panics() {
+    use std::{
+        future::Future,
+        sync::atomic::{AtomicUsize, Ordering},
+        task::{Context, Wake, Waker},
+    };
+    struct FirstPanics(AtomicUsize);
+    impl Wake for FirstPanics {
+        fn wake(self: Arc<Self>) {
+            assert_ne!(self.0.fetch_add(1, Ordering::SeqCst), 0);
+        }
+    }
+    let barrier = Barrier::new(2);
+    let counter = Arc::new(FirstPanics(AtomicUsize::new(0)));
+    let waker = Waker::from(counter.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut tasks: Vec<_> = (0..8).map(|_| Box::pin(barrier.wait())).collect();
+    for task in &mut tasks {
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+    }
+    barrier.signal();
+    assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+    block_on(barrier.signalAndWait());
+    assert_eq!(counter.0.load(Ordering::SeqCst), tasks.len());
+    for task in &mut tasks {
+        assert!(task.as_mut().poll(&mut cx).is_ready());
+    }
+}

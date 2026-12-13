@@ -1,27 +1,53 @@
 use crate::{InjectionToken, Provider, interfaces::modules::ProviderKind};
 use std::collections::{HashMap, HashSet};
 pub fn getInjectionProviders(providers: &[Provider], inject: &[InjectionToken]) -> Vec<Provider> {
-    let lookup: HashMap<_, _> = providers
-        .iter()
-        .map(|provider| (&provider.token, provider))
-        .collect();
-    let mut pending: Vec<_> = inject.iter().rev().collect();
-    let mut included = HashSet::new();
+    collect_providers(providers, inject.iter())
+}
+
+/// Optional dependencies still participate in provider discovery when present.
+/// Rust's DependencySpec already distinguishes optional and required tokens.
+pub fn getInjectionProvidersForDependencies(
+    providers: &[Provider],
+    inject: &[crate::interfaces::modules::DependencySpec],
+) -> Vec<Provider> {
+    collect_providers(providers, inject.iter().map(|dep| &dep.token))
+}
+
+fn collect_providers<'a>(
+    providers: &'a [Provider],
+    inject: impl Iterator<Item = &'a InjectionToken>,
+) -> Vec<Provider> {
+    let mut lookup = HashMap::<InjectionToken, Vec<usize>>::new();
+    for (index, provider) in providers.iter().enumerate() {
+        lookup
+            .entry(provider.token.clone())
+            .or_default()
+            .push(index);
+    }
+    let mut pending: HashSet<_> = inject.collect();
     let mut result = Vec::new();
-    while let Some(token) = pending.pop() {
-        let Some(&provider) = lookup.get(token) else {
-            continue;
-        };
-        if !included.insert(token) {
-            continue;
-        }
-        result.push(provider.clone());
-        match &provider.kind {
-            ProviderKind::Factory { inject, .. } => {
-                pending.extend(inject.iter().rev().map(|dependency| &dependency.token))
+    // Nest filters the provider list once per dependency level. Preserve
+    // declaration order and distinct bindings that share the same token.
+    while !pending.is_empty() {
+        let mut indices = Vec::new();
+        for token in pending.drain() {
+            if let Some(matches) = lookup.remove(token) {
+                indices.extend(matches);
             }
-            ProviderKind::Existing(target) => pending.push(target),
-            ProviderKind::Value(_) => {}
+        }
+        indices.sort_unstable();
+        for index in indices {
+            let provider = &providers[index];
+            result.push(provider.clone());
+            match &provider.kind {
+                ProviderKind::Factory { inject, .. } => {
+                    pending.extend(inject.iter().map(|dependency| &dependency.token))
+                }
+                ProviderKind::Existing(target) => {
+                    pending.insert(target);
+                }
+                ProviderKind::Value(_) => {}
+            }
         }
     }
     result

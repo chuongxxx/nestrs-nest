@@ -1,6 +1,6 @@
 use super::{ClientProxy, ResponseStream, client_proxy::ClientFuture};
 use crate::{
-    PacketMetadata, ReadPacket, RedisOptions, RpcException, WritePacket,
+    PacketMetadata, ReadPacket, RedisOptions, RpcException,
     interfaces::redis_options::replyChannel, transformPatternToRoute,
 };
 use futures_util::{Stream, StreamExt, stream};
@@ -191,7 +191,7 @@ async fn nextResponse(mut pending: Pending) -> Option<(Result<Value, RpcExceptio
         if payload.len() > pending.limit {
             continue;
         }
-        let Ok(packet) = serde_json::from_slice::<WritePacket>(payload) else {
+        let Ok(packet) = crate::IncomingResponseDeserializer::fromBytes(payload) else {
             continue;
         };
         if packet.id != pending.id {

@@ -48,7 +48,8 @@ impl Barrier {
             }
         };
         for (_, waiter) in waiters {
-            waiter.wake();
+            // A faulty executor must not strand the other participants.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waiter.wake()));
         }
     }
     pub async fn wait(&self) {

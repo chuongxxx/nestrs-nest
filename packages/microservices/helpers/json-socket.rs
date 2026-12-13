@@ -8,6 +8,8 @@ const MAX_PREFIX: usize = 32;
 #[derive(Clone, Debug)]
 pub struct JsonSocketOptions {
     pub maxBufferSize: usize,
+    pub maxSendBufferSize: usize,
+    pub incompleteMessageTimeout: Duration,
     pub messageReceiveTimeout: Duration,
     pub drainTimeout: Duration,
 }
@@ -15,12 +17,28 @@ impl Default for JsonSocketOptions {
     fn default() -> Self {
         Self {
             maxBufferSize: 16 * 1024 * 1024,
-            messageReceiveTimeout: Duration::from_secs(30),
+            maxSendBufferSize: 128 * 1024 * 1024,
+            incompleteMessageTimeout: Duration::from_secs(30),
+            messageReceiveTimeout: Duration::from_secs(300),
             drainTimeout: Duration::from_secs(30),
         }
     }
 }
 
+// A zero timeout disables just this deadline. A successful read or write
+// restarts the idle timer but never extends the whole-frame deadline.
+async fn timed<T>(
+    duration: Duration,
+    message: &'static str,
+    job: impl std::future::Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    if duration.is_zero() {
+        return job.await;
+    }
+    tokio::time::timeout(duration, job)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, message))?
+}
 pub struct JsonSocketReader<R> {
     reader: BufReader<R>,
     options: JsonSocketOptions,
@@ -39,15 +57,19 @@ impl<R: AsyncRead + Unpin> JsonSocketReader<R> {
             return Ok(None);
         }
         let timeout = self.options.messageReceiveTimeout;
-        let packet = tokio::time::timeout(timeout, self.readFrame(first[0]))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "incomplete RPC packet"))??;
+        let packet = timed(
+            timeout,
+            "RPC packet receive deadline exceeded",
+            self.readFrame(first[0]),
+        )
+        .await?;
         serde_json::from_slice(&packet)
             .map(Some)
             .map_err(io::Error::other)
     }
 
     async fn readFrame(&mut self, mut next: u8) -> io::Result<Vec<u8>> {
+        let idle = self.options.incompleteMessageTimeout;
         let mut units = 0usize;
         let mut prefix = 0;
         while next != DELIMITER {
@@ -60,14 +82,14 @@ impl<R: AsyncRead + Unpin> JsonSocketReader<R> {
                 .and_then(|size| size.checked_add(usize::from(next - b'0')))
                 .filter(|size| *size <= self.options.maxBufferSize)
                 .ok_or_else(|| invalid("RPC packet exceeds maximum length"))?;
-            next = self.reader.read_u8().await?;
+            next = timed(idle, "incomplete RPC packet", self.reader.read_u8()).await?;
         }
         if units == 0 {
             return Err(invalid("empty RPC packet"));
         }
         let mut body = Vec::with_capacity(units.min(8192));
         while units > 0 {
-            let buffer = self.reader.fill_buf().await?;
+            let buffer = timed(idle, "incomplete RPC packet", self.reader.fill_buf()).await?;
             if buffer.is_empty() {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
@@ -95,7 +117,9 @@ impl<R: AsyncRead + Unpin> JsonSocketReader<R> {
             encoded[..partial.len()].copy_from_slice(partial);
             let used = partial.len();
             self.reader.consume(offset + used);
-            self.reader.read_exact(&mut encoded[used..width]).await?;
+            for byte in &mut encoded[used..width] {
+                *byte = timed(idle, "incomplete RPC packet", self.reader.read_u8()).await?;
+            }
             units = units
                 .checked_sub(utf16Width(&encoded[..width])?)
                 .ok_or_else(|| invalid("RPC packet ends inside a UTF-16 character"))?;
@@ -136,17 +160,94 @@ pub async fn writePacket<W: AsyncWrite + Unpin, T: Serialize>(
 ) -> io::Result<()> {
     let body = serde_json::to_string(packet).map_err(io::Error::other)?;
     let units = body.encode_utf16().count();
-    if units > options.maxBufferSize {
-        return Err(invalid("RPC packet exceeds maximum length"));
+    let prefix = format!("{units}#");
+    if options.maxSendBufferSize != 0
+        && prefix.len().saturating_add(body.len()) > options.maxSendBufferSize
+    {
+        return Err(invalid("RPC send buffer exceeds maximum length"));
     }
-    let mut frame = format!("{units}#").into_bytes();
+    let mut frame = prefix.into_bytes();
     frame.extend_from_slice(body.as_bytes());
-    tokio::time::timeout(options.drainTimeout, writer.write_all(&frame))
-        .await
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
+    drop(body);
+    let mut pending = frame.as_slice();
+    {
+        while !pending.is_empty() {
+            let written = timed(
+                options.drainTimeout,
                 "RPC peer did not read pending response",
+                writer.write(pending),
             )
-        })?
+            .await?;
+            if written == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            pending = &pending[written..];
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{io::duplex, time::sleep};
+    #[tokio::test(start_paused = true)]
+    async fn idle_resets_but_frame_deadline_does_not() {
+        for (idle, total, expected) in [
+            (10, 100, "incomplete RPC packet"),
+            (30, 45, "RPC packet receive deadline exceeded"),
+            (0, 0, "ok"),
+            (30, 100, "ok"),
+        ] {
+            let (mut tx, rx) = duplex(128);
+            let opts = JsonSocketOptions {
+                incompleteMessageTimeout: Duration::from_millis(idle),
+                messageReceiveTimeout: Duration::from_millis(total),
+                ..Default::default()
+            };
+            let mut reader = JsonSocketReader::new(rx, opts);
+            let task = tokio::spawn(async move {
+                for byte in b"2#42" {
+                    tx.write_u8(*byte).await.unwrap();
+                    sleep(Duration::from_millis(20)).await;
+                }
+            });
+            let packet = reader.readPacket::<u32>().await;
+            if expected == "ok" {
+                assert_eq!(packet.unwrap(), Some(42));
+            } else {
+                let err = packet.unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+                assert_eq!(err.to_string(), expected);
+            }
+            task.abort();
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn send_limit_counts_bytes_and_drain_tracks_progress() {
+        let mut config = JsonSocketOptions {
+            maxSendBufferSize: 7,
+            maxBufferSize: 1,
+            ..Default::default()
+        };
+        let mut output = Vec::new();
+        assert!(writePacket(&mut output, &"😀", &config).await.is_err());
+        assert!(output.is_empty());
+        config.maxSendBufferSize = 8;
+        writePacket(&mut output, &"😀", &config).await.unwrap();
+        assert_eq!(output, "4#\"😀\"".as_bytes());
+        let (mut writer, _reader) = duplex(1);
+        let err = writePacket(&mut writer, &42, &config).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let (mut tx, mut rx) = duplex(1);
+        config.drainTimeout = Duration::from_millis(10);
+        let reader = tokio::spawn(async move {
+            for &expected in b"2#42" {
+                sleep(Duration::from_millis(7)).await;
+                assert_eq!(rx.read_u8().await.unwrap(), expected);
+            }
+        });
+        writePacket(&mut tx, &42, &config).await.unwrap();
+        reader.await.unwrap();
+    }
 }

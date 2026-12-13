@@ -31,8 +31,28 @@ pub fn describeEnhancer(value: &Instance) -> String {
     if let Some(v) = value.downcast_ref::<bool>() {
         return v.to_string();
     }
-    if let Some(v) = value.downcast_ref::<i64>() {
-        return v.to_string();
+    macro_rules! scalar {
+        ($($ty:ty),*) => { $(
+            if let Some(v) = value.downcast_ref::<$ty>() {
+                return v.to_string();
+            }
+        )* };
+    }
+    scalar!(&'static str, i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64);
+    if let Some(v) = value.downcast_ref::<serde_json::Value>() {
+        return match v {
+            serde_json::Value::Array(_) => "an array".into(),
+            serde_json::Value::Object(_) => "an object".into(),
+            serde_json::Value::String(s) => s.clone(),
+            _ => v.to_string(),
+        };
+    }
+    if value.is::<Vec<Instance>>() {
+        return "an array".into();
+    }
+    if let Some(token) = value.downcast_ref::<crate::injector::instance_wrapper::InjectionToken>()
+        && let Some(name) = token.reflectedName() {
+        return format!("class {}", crate::helpers::messages::shortClassName(name));
     }
     format!("an instance of native type {:?}", value.as_ref().type_id())
 }
@@ -60,7 +80,7 @@ pub fn assertEnhancer(
         ))
     }
 }
-/// Invalid filters warn and are skipped. Guards/pipes/interceptors fail closed.
+/// Invalid filters warn at registration. Only callable filters can be invoked.
 pub fn warnOnInvalidFilter(
     filter: &Instance,
     description: Option<&str>,

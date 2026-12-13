@@ -104,7 +104,7 @@ impl StandardSchemaSerializerInterceptor {
         schema: &StandardSchema,
         options: Option<HttpValue>,
     ) -> Result<HttpValue, String> {
-        if matches!(value, HttpValue::Null | HttpValue::Bool(false))
+        if matches!(value, HttpValue::Null | HttpValue::Bool(false) | HttpValue::Integer(0) | HttpValue::Unsigned(0))
             || matches!(&value, HttpValue::Number(n) if *n == 0.0 || n.is_nan())
             || matches!(&value, HttpValue::String(s) if s.is_empty())
         {

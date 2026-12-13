@@ -1646,7 +1646,9 @@ fn register_test_enhancer(
     host: &Arc<InstanceWrapper>,
     mut p: NativeProvider,
 ) -> Arc<InstanceWrapper> {
-    let wrapper = module.addInjectable(p.registration, Some(&host.token));
+    // A custom factory descriptor does not imply a class decorator.
+    let wrapper = module.addInjectable(p.registration, None);
+    host.addEnhancerMetadata(wrapper.clone());
     if let Some(c) = p.constructor.take() {
         wrapper.set_native_constructor(c);
     }
@@ -4701,4 +4703,68 @@ fn durable_deferred_dependents_across_contexts_and_injectors_observe_one_failed_
     assert_eq!(owners.load(Ordering::SeqCst), 2);
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
     assert!(block_on(other.waitForContextDeferredLoads(&contexts[3])).is_ok());
+}
+
+#[test]
+fn symbol_property_edges_do_not_collide_with_labels_or_other_symbols() {
+    use crate::injector::{injector::InjectorDependencyContext, module::Module};
+    let injector = Injector::new(Arc::new(NestContainer::default()));
+    let module = Module::new::<Root>("symbols");
+    let make = |name: &str| register_load_fixture(
+        &module, factory(name, Scope::DEFAULT, vec![], |_| unreachable!()),
+    );
+    let consumer = make("consumer");
+    let a = make("a");
+    let b = make("b");
+    let key = InjectorDependencyContext { key: Some("field".into()), ..Default::default() };
+    for spec in [dep("a"),dep("b").withPropertySymbol(1),dep("a").withPropertySymbol(2)] {
+        injector.resolveComponentWrapper(&module,&consumer,&spec,&key).unwrap().unwrap();
+    }
+    let items = consumer.getPropertiesMetadata();
+    assert_eq!(items.len(),3);
+    assert!(Arc::ptr_eq(&items[0].wrapper,&a));
+    assert!(Arc::ptr_eq(&items[1].wrapper,&b));
+    assert_eq!(items[2].symbol,Some(2));
+    let missing = DependencySpec::optional(token("missing")).withPropertySymbol(1);
+    assert!(injector.resolveComponentWrapper(&module,&consumer,&missing,&key).unwrap().is_none());
+    assert_eq!(consumer.getPropertiesMetadata().iter().map(|p|p.symbol).collect::<Vec<_>>(),[None,Some(2)]);
+}
+
+#[test]
+fn skipped_request_provider_links_later_parameters_after_first_error() {
+    use crate::injector::module::Module;
+    let injector = Injector::new(Arc::new(NestContainer::default()));
+    let module = Module::new::<Root>("skip");
+    let found = register_load_fixture(&module, factory("found",Scope::DEFAULT,vec![],|_|unreachable!()));
+    let owner = register_load_fixture(&module, factory("owner",Scope::REQUEST,
+        vec![dep("missing"),dep("found"),dep("later")], |_| unreachable!()));
+    assert!(injector.prepare(&module,&owner).unwrap_err().contains("missing"));
+    assert!(Arc::ptr_eq(owner.getCtorMetadata()[1].as_ref().unwrap(),&found));
+}
+
+#[test]
+fn context_strategy_observes_static_provider_without_repartitioning_it() {
+    use crate::injector::module::Module;
+    let injector = Injector::new(Arc::new(NestContainer::default()));
+    let module = Module::new::<Root>("strategy");
+    let service = register_load_fixture(
+        &module,
+        factory("shared", Scope::DEFAULT, vec![], |_| Ok(Arc::new(4usize))),
+    );
+    let mut instances = Vec::new();
+    for _ in 0..2 {
+        let observed = Arc::new(AtomicUsize::new(0));
+        let count = observed.clone();
+        let request = ContextId::new();
+        let parent = ContextId::new();
+        request.set_strategy_resolver(Arc::new(move |host| {
+            assert_eq!(host.token, token("shared"));
+            assert!(!host.isTreeDurable);
+            count.fetch_add(1, Ordering::SeqCst);
+            parent.clone()
+        }));
+        instances.push(block_on(injector.loadInstance(&service, &module, &request, None)).unwrap());
+        assert!(observed.load(Ordering::SeqCst) > 0);
+    }
+    assert!(Arc::ptr_eq(&instances[0], &instances[1]));
 }

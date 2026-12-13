@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     NestApplication,
-    helpers::json_value::{from_json, to_json},
+    helpers::json_value::to_json,
 };
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
@@ -122,11 +122,17 @@ enum State {
     Closed(Result<(), String>),
 }
 #[derive(Default)]
-pub(crate) struct ServerControl {
+pub struct ServerControl {
     state: Mutex<State>,
     stop_lock: Mutex<()>,
+    // A ServerControl binds at most once. Keep synchronous protocol queries
+    // independent of the asynchronous listener state lock.
+    secure: std::sync::OnceLock<bool>,
 }
 impl ServerControl {
+    pub(crate) fn secure(&self) -> Option<bool> {
+        self.secure.get().copied()
+    }
     pub(crate) async fn listen(
         &self,
         app: &NestApplication,
@@ -224,6 +230,7 @@ impl ServerControl {
         };
         let (shutdown, receiver) = watch::channel(false);
         let transport = app.forTransport();
+        let _ = self.secure.set(info.secure);
         app.getApplicationContext()
             .container()
             .getHttpAdapterHostRef()
@@ -243,12 +250,18 @@ impl ServerControl {
         });
         Ok(info)
     }
-    pub(crate) async fn listenerInfo(&self) -> Option<HttpListenerInfo> {
+    pub async fn listenerInfo(&self) -> Option<HttpListenerInfo> {
         let state = self.state.lock().await;
         match &*state {
             State::Running(r) if r.active() => Some(r.info.clone()),
             _ => None,
         }
+    }
+    pub async fn address(&self) -> Option<HttpBoundAddress> {
+        self.listenerInfo().await.map(|listener| listener.address)
+    }
+    pub async fn close(&self) -> Result<(), String> {
+        self.stop().await
     }
     pub(crate) async fn stop(&self) -> Result<(), String> {
         // A cancelled stop leaves the JoinHandle available to the next caller.
@@ -539,8 +552,8 @@ impl RequestFailure {
         Self { status, message }
     }
 }
-async fn parse_request(
-    mut request: Request<Incoming>,
+async fn parse_request<B: Body<Data=Bytes> + Send + Unpin>(
+    mut request: Request<B>,
     ip: Option<IpAddr>,
     options: &HttpServerOptions,
     parser: super::body_parser::BodyParserSnapshot,
@@ -554,6 +567,7 @@ async fn parse_request(
     let uri = request.uri();
     let path = uri.path_and_query().map_or("/", |v| v.as_str());
     let mut parsed = HttpRequest::new(request.method().as_str(), path);
+    parsed.extensions.insert(request.version());
     // HTTP methods are case-sensitive. Keep the actual wire token for CSRF
     // rather than silently treating an extension method such as "get" as GET.
     parsed.method = request.method().as_str().to_owned();
@@ -626,6 +640,7 @@ async fn parse_request(
     if parser.options.enabled
         && !parser.options.rawBody
         && parser.decoder(&content_type).is_none()
+        && !parser.mounts.contains_key(&content_type)
         && content_type == "multipart/form-data"
         && let (Some(limits), Some(streaming)) = (
             parser.multipart.as_ref(),
@@ -697,7 +712,7 @@ async fn parse_request(
         }
         return Ok((parsed, error));
     }
-    let raw = timeout(options.bodyReadTimeout, async {
+    let wire_bytes = timeout(options.bodyReadTimeout, async {
         let mut bytes = BytesMut::new();
         while let Some(frame) = request.body_mut().frame().await {
             let frame = frame.map_err(|_| RequestFailure::new(400, "Invalid request body"))?;
@@ -712,10 +727,16 @@ async fn parse_request(
     })
     .await
     .map_err(|_| RequestFailure::new(408, "Request body timeout"))??;
-    let failure = if parser.options.enabled {
+    let mount = parser.mounts.get(&content_type);
+    if let Some(mount) = mount {
+        parsed.extensions.insert(super::body_parser::ParserBoundary(mount.boundary));
+    }
+    let failure = if parser.options.enabled || mount.is_some() {
         // Custom decoders retain the CP36 contract: they receive original wire bytes.
-        if let Some(decoder) = parser.decoder(&content_type) {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decoder(&parsed, &raw)))
+        if mount.and_then(|m| m.limit).is_some_and(|limit| wire_bytes.len() > limit) {
+            Some(HttpError::new(413, "Request body too large"))
+        } else if let Some(decoder) = parser.decoder(&content_type) {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decoder(&parsed, &wire_bytes)))
                 .unwrap_or_else(|_| Err(HttpError::Unknown("body decoder panicked".into())))
             {
                 Ok(value) => {
@@ -726,16 +747,16 @@ async fn parse_request(
             }
         } else {
             let decoded = if codings.is_empty() {
-                Ok(raw.clone())
+                Ok(wire_bytes.clone())
             } else if let Some(config) = parser.decompression.as_ref() {
-                super::payload_options::decode_content(raw.clone(), codings, config.maxDecodedBytes)
+                super::payload_options::decode_content(wire_bytes.clone(), codings, config.maxDecodedBytes)
                     .await
             } else {
                 Err(HttpError::new(415, "Unsupported Content-Encoding"))
             };
             match decoded {
                 Ok(decoded)
-                    if content_type == "multipart/form-data" && parser.multipart.is_some() =>
+                    if mount.is_none() && content_type == "multipart/form-data" && parser.multipart.is_some() =>
                 {
                     super::payload_options::parse_multipart(
                         &mut parsed,
@@ -747,7 +768,9 @@ async fn parse_request(
                     .await
                     .err()
                 }
-                Ok(decoded) => match parse_body(&decoded, &content_type) {
+                Ok(decoded) if mount.and_then(|m| m.limit).is_some_and(|n| decoded.len() > n) =>
+                    Some(HttpError::new(413, "Request body too large")),
+                Ok(decoded) => match parse_body(&decoded, mount.map_or(content_type.as_str(), |m| m.kind.mediaType()), parsed.header("content-type")) {
                     Ok(value) => {
                         parsed.body = value;
                         None
@@ -761,7 +784,7 @@ async fn parse_request(
         None
     };
     if parser.options.rawBody {
-        parsed.rawBody = raw;
+        parsed.rawBody = wire_bytes;
     }
     Ok((parsed, failure))
 }
@@ -784,34 +807,54 @@ fn parse_form(bytes: &[u8]) -> BTreeMap<String, HttpValue> {
     }
     values
 }
-fn parse_body(raw: &[u8], content_type: &str) -> Result<HttpValue, RequestFailure> {
-    if raw.is_empty() {
-        return Ok(HttpValue::Null);
+#[path = "body-codec.rs"]
+mod body_codec;
+use body_codec::parse_body;
+pub use body_codec::{parseLimit, getCharset, decode};
+
+impl NestApplication {
+    /// Run the HTTP parser, middleware, route and wire encoders without opening a port.
+    /// The response remains a stream, including cancellation and finish observers.
+    pub async fn inject(&self, request: Request<Bytes>) -> Result<Response<WireBody>, String> {
+        self.injectWithOptions(request, &HttpServerOptions::default()).await
     }
-    if content_type == "application/json" || content_type.ends_with("+json") {
-        let json = serde_json::from_slice(raw)
-            .map_err(|_| RequestFailure::new(400, "Invalid JSON body"))?;
-        from_json(json).map_err(|_| RequestFailure::new(400, "Invalid JSON number"))
-    } else if content_type == "application/x-www-form-urlencoded" {
-        Ok(HttpValue::Object(parse_form(raw)))
-    } else if content_type.starts_with("text/") {
-        String::from_utf8(raw.to_vec())
-            .map(HttpValue::String)
-            .map_err(|_| RequestFailure::new(400, "Invalid UTF-8 body"))
-    } else {
-        Ok(HttpValue::Bytes(raw.to_vec()))
+    pub async fn injectWithOptions(&self, mut request: Request<Bytes>, options: &HttpServerOptions) -> Result<Response<WireBody>, String> {
+        options.validate()?;
+        self.init().await?;
+        if !request.headers().contains_key(hyper::header::HOST) {
+            let host = request.uri().authority().map_or("localhost", |a| a.as_str());
+            let value = HeaderValue::from_str(host).map_err(|e| e.to_string())?;
+            request.headers_mut().insert(hyper::header::HOST, value);
+        }
+        Ok(serve_request(self, request.map(Full::new), Some(std::net::Ipv4Addr::LOCALHOST.into()), options).await)
     }
 }
-async fn serve_request(
+#[derive(Default)]
+pub(crate) struct WireFinish(pub std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+async fn serve_request<B: Body<Data=Bytes> + Send + Unpin>(
     app: &NestApplication,
-    request: Request<Incoming>,
+    request: Request<B>,
     ip: Option<IpAddr>,
     options: &HttpServerOptions,
 ) -> Response<WireBody> {
     let method = request.method().as_str().to_owned();
     let path = request.uri().path().to_owned();
-    let hook = app.httpHooksSnapshot().bodyFinished;
-    let response = serve_request_inner(app, request, ip, options).await;
+    let hooks = app.httpHooksSnapshot();
+    let mut hook = hooks.bodyFinished;
+    let finish = hooks.finish.map(|_| std::sync::Arc::new(WireFinish::default()));
+    let response = serve_request_inner(app, request, ip, options, finish.clone()).await;
+    if let Some(slot) = finish {
+        let previous = hook;
+        hook = Some(std::sync::Arc::new(move |event| {
+            let callback = slot.0.lock().unwrap().take();
+            if event.outcome == super::ResponseBodyOutcome::Consumed
+                && let Some(callback) = callback {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback));
+            }
+            if let Some(previous) = &previous { previous(event); }
+        }));
+    }
     let status = response.status().as_u16();
     let (parts, body) = response.into_parts();
     Response::from_parts(
@@ -819,11 +862,12 @@ async fn serve_request(
         super::wire_observer::observe(body, hook, method, path, status),
     )
 }
-async fn serve_request_inner(
+async fn serve_request_inner<B: Body<Data=Bytes> + Send + Unpin>(
     app: &NestApplication,
-    request: Request<Incoming>,
+    request: Request<B>,
     ip: Option<IpAddr>,
     options: &HttpServerOptions,
+    finish: Option<std::sync::Arc<WireFinish>>,
 ) -> Response<WireBody> {
     let head = request.method() == hyper::Method::HEAD;
     let payload = app.bodyParserSnapshot();
@@ -843,6 +887,7 @@ async fn serve_request_inner(
         .collect::<Vec<_>>();
     let has_range = request.header("range").is_some();
     let incomplete_body = request.extensions.get::<IncompleteWireBody>().is_some();
+    if let Some(slot) = &finish { request.extensions.insert(std::sync::Arc::downgrade(slot)); }
     let response = match failure {
         Some(error) => app.dispatchBodyError(request, error).await,
         None => app.dispatch(request).await,
@@ -858,7 +903,10 @@ async fn serve_request_inner(
         .await
         {
             Ok(response) => response,
-            Err(_) => error_response(500, "Internal server error", head),
+            Err(_) => {
+                if let Some(slot) = finish { slot.0.lock().unwrap().take(); }
+                error_response(500, "Internal server error", head)
+            }
         },
         Err(_) => error_response(500, "Internal server error", head),
     };
@@ -1099,6 +1147,21 @@ async fn wire_response(
                             )
                         }
                     }
+                } else if let Some(text) = value.downcast_ref::<String>().map(String::as_str)
+                    .or_else(|| value.downcast_ref::<&'static str>().copied())
+                {
+                    // Manual HttpServer handlers return an erased Instance directly,
+                    // without the controller macro's IntoNativeResponse conversion.
+                    content_type = Some("text/html; charset=utf-8");
+                    Bytes::copy_from_slice(text.as_bytes())
+                } else if let Some(bytes) = value.downcast_ref::<Vec<u8>>() {
+                    content_type = Some("application/octet-stream");
+                    Bytes::copy_from_slice(bytes)
+                } else if let Some(bytes) = value.downcast_ref::<Bytes>() {
+                    content_type = Some("application/octet-stream");
+                    bytes.clone()
+                } else if value.is::<()>() {
+                    Bytes::new()
                 } else {
                     return Err("unsupported HTTP response type".into());
                 },

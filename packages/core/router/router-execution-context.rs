@@ -1,3 +1,4 @@
+use crate::helpers::handler_metadata_storage::HandlerObservableNotifier;
 use crate::{
     adapters::{AbstractHttpAdapter, HttpRequest, HttpResponse, ResponseRef},
     exceptions::base_exception_filter::HttpError,
@@ -23,17 +24,125 @@ use crate::{
     },
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
+pub use nest_common::decorators::http::ParamProperties;
 use std::{
     any::TypeId,
     sync::{Arc, Mutex},
 };
-#[derive(Clone)]
-pub struct ParamProperties {
-    pub index: usize,
-    pub kind: RouteParamtypes,
-    pub data: Option<String>,
-    pub metatype: Option<TypeId>,
-    pub pipes: Vec<PipeTransform>,
+
+#[derive(Default, Clone)]
+struct RouteHandlerObservableNotifier {
+    state: Arc<Mutex<(bool, Option<Arc<dyn Fn() + Send + Sync>>)>>,
+}
+impl RouteHandlerObservableNotifier {
+    fn next(&self) {
+        let listener = {
+            let mut state = self.state.lock().unwrap();
+            state.0 = true;
+            state.1.clone()
+        };
+        if let Some(listener) = listener {
+            listener();
+        }
+    }
+    fn unsubscribe(&self) {
+        let old = self.state.lock().unwrap().1.take();
+        drop(old);
+    }
+}
+impl HandlerObservableNotifier for RouteHandlerObservableNotifier {
+    type Subscription = Self;
+    fn subscribe(&self, listener: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let (emitted, old) = {
+            let mut state = self.state.lock().unwrap();
+            let emitted = state.0;
+            (emitted, state.1.replace(listener.clone()))
+        };
+        drop(old);
+        if emitted {
+            listener();
+        }
+        self.clone()
+    }
+}
+
+type WeakBody = std::sync::Weak<dyn std::any::Any + Send + Sync>;
+#[derive(Default)]
+struct HandlerStreams {
+    bodies: Mutex<Vec<WeakBody>>,
+    streamed: std::sync::atomic::AtomicBool,
+}
+impl HandlerStreams {
+    fn trackHandlerStream(&self, value: &Instance) {
+        if crate::router::streaming_body::isStreamingBody(value) {
+            self.streamed
+                .store(true, std::sync::atomic::Ordering::Release);
+        } else if !value.is::<nest_common::StreamableFile>() {
+            return;
+        }
+        let mut bodies = self.bodies.lock().unwrap();
+        if bodies.len() == bodies.capacity() {
+            bodies.retain(|body| body.strong_count() != 0);
+        }
+        bodies.push(Arc::downgrade(value));
+    }
+    fn observeHandlerResult(
+        self: &Arc<Self>,
+        value: Instance,
+        notifier: &RouteHandlerObservableNotifier,
+    ) -> Result<Instance, String> {
+        if let Some(stream) = value.downcast_ref::<crate::NativeResultStream>() {
+            notifier.next();
+            let tracker = self.clone();
+            return Ok(Arc::new(
+                stream.tap(move |item| tracker.trackHandlerStream(item))?,
+            ));
+        }
+        self.trackHandlerStream(&value);
+        Ok(value)
+    }
+    fn pickStreamingBody(&self, result: &Instance) -> Option<Instance> {
+        use crate::router::streaming_body::{getSource, isStreamingBody, isStreamingBodyConsumed};
+        if isStreamingBody(result) {
+            return Some(result.clone());
+        }
+        if !self.streamed.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        // An ordered list preserves insertion order. BTreeMap follows key order.
+        let first = if let Some(fields) = result.downcast_ref::<Vec<(String, Instance)>>() {
+            fields.iter().map(|(_, v)| v).find(|v| isStreamingBody(v))?
+        } else {
+            result
+                .downcast_ref::<std::collections::BTreeMap<String, Instance>>()?
+                .values()
+                .find(|v| isStreamingBody(v))?
+        };
+        let body = getSource(first);
+        (!body.is_some_and(isStreamingBodyConsumed)).then(|| first.clone())
+    }
+    fn discard(&self) {
+        let pending = std::mem::take(&mut *self.bodies.lock().unwrap());
+        Self::release(pending);
+    }
+    fn releaseOnceResponseIsOver(&self, req: &HttpRequest, result: &Instance) {
+        let mut bodies = std::mem::take(&mut *self.bodies.lock().unwrap());
+        let sent = Arc::downgrade(result);
+        bodies.retain(|body| !body.ptr_eq(&sent) && body.strong_count() != 0);
+        if !bodies.is_empty() {
+            req.cancellation().onClose(move || Self::release(bodies));
+        }
+    }
+    fn release(bodies: Vec<WeakBody>) {
+        for body in bodies.into_iter().filter_map(|body| body.upgrade()) {
+            crate::helpers::destroy_unsent_body::discardBody(&body);
+        }
+    }
+}
+impl Drop for HandlerStreams {
+    fn drop(&mut self) {
+        Self::release(std::mem::take(self.bodies.get_mut().unwrap()));
+    }
 }
 pub type HandlerCallback = Arc<
     dyn Fn(Arc<HttpRequest>, ResponseRef, ContextId, Vec<Instance>) -> InterceptorFuture
@@ -95,10 +204,10 @@ impl NativeHttpEnhancers {
                 Binding::Pipe(Some(_), ..) => {}
             }
         }
-        self.guards.append(&mut next.guards);
-        self.pipes.append(&mut next.pipes);
-        self.interceptors.append(&mut next.interceptors);
-        self.filters.append(&mut next.filters);
+        nest_common::UseGuards(&mut self.guards, next.guards);
+        nest_common::UsePipes(&mut self.pipes, next.pipes);
+        nest_common::UseInterceptors(&mut self.interceptors, next.interceptors);
+        nest_common::UseFilters(&mut self.filters, next.filters);
         self.bindings.append(&mut next.bindings);
     }
 }
@@ -126,6 +235,7 @@ pub struct HandlerMetadata {
     pub status: Option<u16>,
     pub headers: Vec<CustomHeader>,
     pub responseHandled: bool,
+    pub responsePassthrough: bool,
     pub redirect: Option<RedirectResponse>,
     pub renderTemplate: Option<String>,
     pub sse: bool,
@@ -172,6 +282,7 @@ impl HandlerMetadata {
             status: None,
             headers: vec![],
             responseHandled: false,
+            responsePassthrough: false,
             redirect: None,
             renderTemplate: None,
             sse: false,
@@ -221,6 +332,7 @@ impl RouterExecutionContext {
         context: ContextId,
     ) -> Result<bool, HttpError> {
         Self::validateMetadata(&metadata).map_err(HttpError::Unknown)?;
+        let _close = super::router_response_controller::requestClose(&req);
         struct NextLease(NextControl);
         impl Drop for NextLease {
             fn drop(&mut self) {
@@ -249,7 +361,14 @@ impl RouterExecutionContext {
         // by the native decoder in this invocation, so an unrelated handler
         // error remains a server error. No DTO values or serde internals leak.
         let input_errors = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
+        let tracking = (!Self::usesSse(&metadata)).then(|| {
+            (
+                Arc::new(HandlerStreams::default()),
+                RouteHandlerObservableNotifier::default(),
+            )
+        });
         let handler: CallHandler = {
+            let tracking = tracking.clone();
             let input_errors = input_errors.clone();
             let metadata = metadata.clone();
             let req = req.clone();
@@ -264,14 +383,22 @@ impl RouterExecutionContext {
                 let control = control.clone();
                 let signer = signer.clone();
                 let input_errors = input_errors.clone();
+                let tracking = tracking.clone();
                 Box::pin(async move {
+                    let req = if let Some(fields) = req.extensions.get::<crate::adapters::upload_storage::MultipartFields>() {
+                        let mut request = (*req).clone();
+                        request.body = fields.body.clone();
+                        request.file = fields.file.clone();
+                        request.files = fields.files.clone();
+                        Arc::new(request)
+                    } else { req };
                     let values = match Self::createPipesFn(
                         &metadata,
                         &req,
                         &res,
                         &next,
                         &control,
-                        signer.as_deref(),
+                        signer,
                         &input_errors,
                     )
                     .await
@@ -284,43 +411,98 @@ impl RouterExecutionContext {
                             return Ok(Arc::new(RouteFailure(error)) as Instance);
                         }
                     };
-                    (metadata.handler)(req, res, context, values).await
+                    let value = (metadata.handler)(req, res, context, values).await?;
+                    match tracking {
+                        Some((tracker, notifier)) => tracker.observeHandlerResult(value, &notifier),
+                        None => Ok(value),
+                    }
                 })
             })
         };
-        let result = InterceptorsConsumer
-            .intercept(
-                metadata.interceptors.clone(),
-                args,
-                metadata.controller,
-                Some(metadata.methodName.clone()),
-                handler,
-                Some("http"),
-            )
-            .await
-            .map_err(|error| {
-                if input_errors.lock().unwrap().contains(&error) {
-                    HttpError::new(400, error)
-                } else {
-                    HttpError::Unknown(error)
-                }
-            })?;
-        // Even manual responses must subscribe to the result stream; a lazy
-        // interceptor can defer the actual handler (and its call to Next).
-        let result = if !Self::reflectSse(&metadata) {
-            if let Some(stream) = result.downcast_ref::<crate::NativeResultStream>() {
-                stream.lastValue().await.map_err(|error| {
+        let invocation = async {
+            let result = InterceptorsConsumer
+                .intercept(
+                    metadata.interceptors.clone(),
+                    args,
+                    metadata.controller,
+                    Some(metadata.methodName.clone()),
+                    handler,
+                    Some("http"),
+                )
+                .await
+                .map_err(|error| {
                     if input_errors.lock().unwrap().contains(&error) {
                         HttpError::new(400, error)
                     } else {
                         HttpError::Unknown(error)
                     }
-                })?
+                })?;
+            // Even manual responses must subscribe to the result stream; a lazy
+            // interceptor can defer the actual handler (and its call to Next).
+            let result = if !Self::usesSse(&metadata) {
+                responseController
+                    .resolveResult(result)
+                    .await
+                    .map_err(|error| {
+                        if input_errors.lock().unwrap().contains(&error) {
+                            HttpError::new(400, error)
+                        } else {
+                            HttpError::Unknown(error)
+                        }
+                    })?
             } else {
                 result
+            };
+            Ok::<_, HttpError>(result)
+        };
+        let result = if let Some((tracker, notifier)) = &tracking {
+            let ready = Arc::new(tokio::sync::Notify::new());
+            let signal = ready.clone();
+            let subscription = notifier.subscribe(Arc::new(move || signal.notify_one()));
+            let cancellation = req.cancellation();
+            let disconnect = async {
+                ready.notified().await;
+                cancellation.cancelled().await;
+            };
+            let outcome = tokio::select! {
+                biased;
+                _ = disconnect => None,
+                value = invocation => Some(value),
+            };
+            let emitted = subscription.state.lock().unwrap().0;
+            subscription.unsubscribe();
+            let Some(value) = outcome else {
+                tracker.discard();
+                return Ok(false);
+            };
+            let value = match value {
+                Ok(value) => value,
+                Err(error) => {
+                    tracker.discard();
+                    return Err(error);
+                }
+            };
+            if emitted && cancellation.isCancelled() {
+                tracker.discard();
+                destroyUnsentBody(&value).await;
+                return Ok(false);
             }
+            if let Some(failure) = value.downcast_ref::<RouteFailure>() {
+                tracker.discard();
+                return Err(failure.0.clone());
+            }
+            let value = if !Self::isResponseHandled(&metadata)
+                && Self::reflectRedirect(&metadata).is_none()
+                && Self::reflectRenderTemplate(&metadata).is_none()
+            {
+                tracker.pickStreamingBody(&value).unwrap_or(value)
+            } else {
+                value
+            };
+            tracker.releaseOnceResponseIsOver(&req, &value);
+            value
         } else {
-            result
+            invocation.await?
         };
         let next_state = continuation.take();
         // Typed native handler failures survive the type-erased interceptor value.
@@ -356,12 +538,37 @@ impl RouterExecutionContext {
                 }
                 other => other,
             })?;
-        if Self::isResponseHandled(&metadata) && !self.adapter.isHeadersSent(&res) {
+        if Self::manualResponse(&metadata) && !self.adapter.isHeadersSent(&res) {
             return Err(HttpError::Unknown(
                 "manual response handler completed without sending or calling next".into(),
             ));
         }
         Ok(false)
+    }
+    /// Route discovery has already materialized the descriptor. Keep the
+    /// shared registration immutable when binding per-request enhancers.
+    pub fn getMetadata(
+        route: &super::interfaces::resolved_route_interface::ResolvedRoute,
+    ) -> Arc<HandlerMetadata> {
+        route.handler.clone()
+    }
+    pub fn exchangeKeysForValues<'a>(
+        keys: &[usize],
+        metadata: &'a HandlerMetadata,
+    ) -> Result<Vec<&'a ParamProperties>, String> {
+        let params: std::collections::HashMap<_, _> = metadata
+            .params
+            .iter()
+            .map(|param| (param.index, param))
+            .collect();
+        keys.iter()
+            .map(|index| {
+                params
+                    .get(index)
+                    .copied()
+                    .ok_or_else(|| format!("unknown route parameter {index}"))
+            })
+            .collect()
     }
     pub fn reflectRedirect(metadata: &HandlerMetadata) -> Option<&RedirectResponse> {
         metadata.redirect.as_ref()
@@ -378,6 +585,17 @@ impl RouterExecutionContext {
     pub fn reflectSse(metadata: &HandlerMetadata) -> bool {
         metadata.sse
     }
+    fn usesSse(metadata: &HandlerMetadata) -> bool {
+        Self::reflectSse(metadata)
+            && Self::reflectRedirect(metadata).is_none()
+            && Self::reflectRenderTemplate(metadata).is_none()
+    }
+    fn manualResponse(metadata: &HandlerMetadata) -> bool {
+        Self::isResponseHandled(metadata)
+            && !Self::reflectSse(metadata)
+            && Self::reflectRedirect(metadata).is_none()
+            && Self::reflectRenderTemplate(metadata).is_none()
+    }
     pub fn reflectSseOptions(metadata: &HandlerMetadata) -> Option<usize> {
         metadata.sseMaxPendingDataLength
     }
@@ -389,6 +607,7 @@ impl RouterExecutionContext {
         metadata: &HandlerMetadata,
         args: Vec<ContextArgument>,
     ) -> Result<(), HttpError> {
+        let request = args.first().and_then(|arg| arg.clone().downcast::<HttpRequest>().ok());
         if GuardsConsumer
             .tryActivate(
                 &metadata.guards,
@@ -402,7 +621,10 @@ impl RouterExecutionContext {
         {
             Ok(())
         } else {
-            Err(HttpError::new(403, "Forbidden resource"))
+            if let Some(failure) = request.and_then(|req| req.extensions.remove::<nest_common::contracts::native_response::RouteFailure>()) {
+                return Err(failure.0.clone());
+            }
+            Err(nest_common::ForbiddenException::new(crate::guards::FORBIDDEN_MESSAGE).into())
         }
     }
     async fn extractValue(
@@ -450,25 +672,43 @@ impl RouterExecutionContext {
         }
     }
     /// Independent parameters are polled concurrently. Each individual pipe chain
-    /// is sequential; only the first observed error escapes, dropping other futures.
-    /// Rust cancellation differs from Promise.all (which does not cancel siblings).
+    /// is sequential. Report the first rejection without stopping siblings
+    /// on a running asynchronous executor. Stop background work on disconnect.
     async fn createPipesFn(
-        metadata: &HandlerMetadata,
+        metadata: &Arc<HandlerMetadata>,
         req: &Arc<HttpRequest>,
         res: &ResponseRef,
         next: &NextCallback,
         control: &NextControl,
-        signer: Option<&CookieSigner>,
-        input_errors: &Mutex<std::collections::HashSet<String>>,
+        signer: Option<Arc<CookieSigner>>,
+        input_errors: &Arc<Mutex<std::collections::HashSet<String>>>,
     ) -> Result<Vec<Instance>, crate::pipes::pipes_consumer::PipeInvocationError> {
         use crate::pipes::pipes_consumer::PipeInvocationError;
         let mut values =
             Self::createNullArray(Self::getArgumentsLength(Self::getParamsMetadata(metadata))?);
         let mut pending = FuturesUnordered::new();
-        for param in Self::getParamsMetadata(metadata) {
+        for index in 0..metadata.params.len() {
+            let (metadata, req, res, next, control, signer, input_errors) = (
+                metadata.clone(),
+                req.clone(),
+                res.clone(),
+                next.clone(),
+                control.clone(),
+                signer.clone(),
+                input_errors.clone(),
+            );
             pending.push(async move {
-                let value =
-                    Self::extractValue(metadata, param, req, res, next, control, signer).await?;
+                let param = &metadata.params[index];
+                let value = Self::extractValue(
+                    &metadata,
+                    param,
+                    &req,
+                    &res,
+                    &next,
+                    &control,
+                    signer.as_deref(),
+                )
+                .await?;
                 // A custom parameter factory may return the native response handle.
                 // As in upstream, do not transform or decode that response as input.
                 let response: Instance = res.clone();
@@ -484,7 +724,7 @@ impl RouterExecutionContext {
                             metatype: param.metatype,
                             r#type: param.kind,
                             data: param.data.clone(),
-                            schema: metadata.parameterSchemas.get(&param.index).cloned(),
+                            schema: metadata.parameterSchemas.get(&param.index).cloned().or_else(||param.schema.clone()),
                         },
                         &pipes,
                     )
@@ -521,7 +761,24 @@ impl RouterExecutionContext {
             });
         }
         while let Some(result) = pending.next().await {
-            let (index, value) = result?;
+            let (index, value) = match result {
+                Ok(pair) => pair,
+                Err(error) => {
+                    if !pending.is_empty()
+                        && let Ok(runtime) = tokio::runtime::Handle::try_current()
+                    {
+                        let closed = req.cancellation();
+                        runtime.spawn(async move {
+                            tokio::select! {
+                                biased;
+                                _=closed.cancelled()=>{},
+                                _=async move{while pending.next().await.is_some(){}}=>{},
+                            }
+                        });
+                    }
+                    return Err(error);
+                }
+            };
             values[index] = value;
         }
         Ok(values)
@@ -534,7 +791,7 @@ impl RouterExecutionContext {
         res: &ResponseRef,
         status: u16,
     ) -> Result<(), HttpError> {
-        if Self::isResponseHandled(metadata) || self.adapter.isHeadersSent(res) {
+        if Self::manualResponse(metadata) || self.adapter.isHeadersSent(res) {
             // A manually published body belongs to the transport, not the discarded result.
             let published = res
                 .lock()
@@ -548,17 +805,7 @@ impl RouterExecutionContext {
             return Ok(());
         }
         let controller = RouterResponseController::new(self.adapter.clone());
-        let result = if let Some(default) = Self::reflectRedirect(metadata) {
-            // Redirect ignores a non-redirect return value; close unused streams.
-            destroyUnsentBody(&result).await;
-            controller
-                .redirect(
-                    result.downcast_ref::<RedirectResponse>().cloned(),
-                    res,
-                    default.clone(),
-                )
-                .await
-        } else if let Some(template) = Self::reflectRenderTemplate(metadata) {
+        let result = if let Some(template) = Self::reflectRenderTemplate(metadata) {
             let Some(renderer) = self
                 .config
                 .as_ref()
@@ -570,6 +817,10 @@ impl RouterExecutionContext {
             controller
                 .render(renderer, template, result, res, status)
                 .await
+        } else if let Some(default) = Self::reflectRedirect(metadata) {
+            destroyUnsentBody(&result).await;
+            let redirect = RouterResponseController::redirectResult(&result);
+            controller.redirect(redirect, res, default.clone()).await
         } else if Self::reflectSse(metadata) {
             return controller
                 .sseValueWithLimitTyped(
@@ -637,21 +888,12 @@ impl RouterExecutionContext {
         }) {
             return Err("missing custom route parameter factory".into());
         }
-        if let Some(template) = &metadata.renderTemplate
-            && (template.trim().is_empty()
-                || metadata.redirect.is_some()
-                || metadata.sse
-                || metadata.responseHandled)
-        {
-            return Err("invalid render template or conflicting response mode".into());
-        }
         if metadata
-            .params
-            .iter()
-            .any(|p| p.kind == RouteParamtypes::Next)
-            && (metadata.sse || metadata.redirect.is_some() || metadata.renderTemplate.is_some())
+            .renderTemplate
+            .as_ref()
+            .is_some_and(|template| template.trim().is_empty())
         {
-            return Err("Next cannot be combined with automatic redirect, SSE or rendering".into());
+            return Err("invalid render template".into());
         }
         for param in &metadata.params {
             if (param.kind == RouteParamtypes::Custom)
@@ -663,7 +905,8 @@ impl RouterExecutionContext {
                 ));
             }
         }
-        if metadata.parameterSchemas.keys().any(|index| {
+        if metadata.params.iter().any(|p|p.schema.is_some() && !Self::isPipeable(p.kind))
+            || metadata.parameterSchemas.keys().any(|index| {
             !metadata
                 .params
                 .iter()
@@ -715,11 +958,12 @@ impl RouterExecutionContext {
         )
     }
     pub fn isResponseHandled(metadata: &HandlerMetadata) -> bool {
-        metadata.responseHandled
-            || metadata
-                .params
-                .iter()
-                .any(|p| p.kind == RouteParamtypes::Next)
+        !metadata.responsePassthrough
+            && (metadata.responseHandled
+                || metadata
+                    .params
+                    .iter()
+                    .any(|p| matches!(p.kind, RouteParamtypes::Next | RouteParamtypes::Response)))
     }
     pub fn emptyResponse() -> ResponseRef {
         Arc::new(Mutex::new(HttpResponse::default()))
@@ -734,5 +978,65 @@ impl nest_common::utils::extend_metadata::ParamArgsMetadata for HandlerMetadata 
     type Parameter = ParamProperties;
     fn paramArgsMetadata(&self) -> &[ParamProperties] {
         RouterExecutionContext::getParamsMetadata(self)
+    }
+}
+
+#[cfg(test)]
+mod upstream_contract {
+    use super::*;
+
+    #[test]
+    fn notifier_replays_replaces_and_unsubscribes_without_holding_state() {
+        let notifier = RouteHandlerObservableNotifier::default();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        notifier.next();
+        for label in ["first", "second"] {
+            let log = log.clone();
+            notifier.subscribe(Arc::new(move || log.lock().unwrap().push(label)));
+        }
+        notifier.next();
+        notifier.unsubscribe();
+        notifier.next();
+        let current = notifier.clone();
+        let copy = log.clone();
+        notifier.subscribe(Arc::new(move || {
+            current.unsubscribe();
+            copy.lock().unwrap().push("last");
+        }));
+        notifier.next();
+        assert_eq!(*log.lock().unwrap(), ["first", "second", "second", "last"]);
+    }
+
+    #[test]
+    fn response_metadata_and_passthrough_are_independent() {
+        use RouterExecutionContext as R;
+        let mut meta =
+            HandlerMetadata::new("show", Arc::new(|_, _, _, _| panic!("reflection only")));
+        assert!(R::reflectResponseHeaders(&meta).is_empty());
+        assert!(R::reflectHttpStatusCode(&meta).is_none());
+        assert!(!R::isResponseHandled(&meta));
+        meta.status = Some(201);
+        meta.headers.push(CustomHeader {
+            name: "X-Page".into(),
+            value: Arc::new(|| "1".into()),
+        });
+        meta.renderTemplate = Some("show".into());
+        meta.redirect = Some(RedirectResponse {
+            url: "/next".into(),
+            statusCode: Some(307),
+        });
+        meta.sse = true;
+        assert_eq!(R::reflectHttpStatusCode(&meta), Some(201));
+        assert_eq!(R::reflectResponseHeaders(&meta)[0].name, "X-Page");
+        assert_eq!(R::reflectRenderTemplate(&meta), Some("show"));
+        assert_eq!(R::reflectRedirect(&meta).unwrap().url, "/next");
+        assert!(R::reflectSse(&meta));
+        assert!(!R::usesSse(&meta));
+        meta.responseHandled = true;
+        assert!(R::isResponseHandled(&meta));
+        meta.responsePassthrough = true;
+        assert!(!R::isResponseHandled(&meta));
+        assert!(R::isPipeable(RouteParamtypes::SignedCookies));
+        assert!(!R::isPipeable(RouteParamtypes::Response));
     }
 }

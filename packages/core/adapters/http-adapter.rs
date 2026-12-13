@@ -1,6 +1,233 @@
 use crate::injector::instance_wrapper::Instance;
 pub use nest_common::contracts::http::*;
 use std::sync::Arc;
+use nest_common::interfaces::http::{HttpHandler, HttpServer};
+use nest_common::contracts::middleware::Middleware;
+
+pub(crate) fn parsePort(port: impl ToString) -> Result<u16, String> {
+    let port = port.to_string();
+    if !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid TCP port".into());
+    }
+    port.parse().map_err(|_| "invalid TCP port".into())
+}
+
+/// Borrows a live server. Overridden verb methods on a platform instance are
+/// preserved, including the distinction between no path and an explicit "/".
+pub struct HttpAdapter<'a, S: HttpServer + ?Sized> {
+    instance: &'a S,
+    server: Option<Instance>,
+}
+macro_rules! delegate_routes {
+    ($($verb:ident),+ $(,)?) => {$(
+        pub fn $verb(&self, path: Option<&str>, handler: HttpHandler) -> Result<(), String> {
+            self.instance.$verb(path, handler)
+        }
+    )+};
+}
+impl<'a, S: HttpServer + ?Sized> HttpAdapter<'a, S> {
+    pub fn new(instance: &'a S) -> Self { Self { instance, server: None } }
+    pub fn getInstance(&self) -> &'a S { self.instance }
+    pub fn setInstance(&mut self, instance: &'a S) { self.instance = instance; }
+    /// Like setInstance, this changes the adapter handle only. Use
+    /// HttpAdapterBinding to install the actual listener at bootstrap.
+    pub fn setHttpServer(&mut self, server: Instance) -> &mut Self {
+        self.server = Some(server);
+        self
+    }
+    pub fn getHttpServer(&self) -> Option<Instance> {
+        self.server.clone().or_else(|| self.instance.getHttpServer())
+    }
+    pub fn setOnRequestHook(&self, hook: Option<super::RequestHook>) {
+        self.instance.setOnRequestHook(hook)
+    }
+    pub fn enableCorsWithPrefix(&self, options: nest_common::CorsOptions, prefix: Option<&str>)
+        -> Result<(), String>
+    {
+        self.instance.enableCorsWithPrefix(options, prefix)
+    }
+    pub fn r#use(&self, middleware: Middleware) -> Result<(), String> {
+        self.instance.r#use(middleware)
+    }
+    pub fn createMiddlewareFactory(&self, method: &str)
+        -> Box<dyn Fn(&str, Middleware) -> Result<(), String> + '_>
+    {
+        self.instance.createMiddlewareFactory(method)
+    }
+    pub fn applyVersionFilter(&self, handler: Middleware, versions: Vec<Option<String>>,
+        options: nest_common::VersioningOptions) -> Middleware
+    {
+        self.instance.applyVersionFilter(handler, versions, options)
+    }
+    pub fn registerSecurityHook(&self, hook: nest_common::interfaces::http::SecurityRequestHook)
+        -> Result<(), String>
+    {
+        self.instance.registerSecurityHook(hook)
+    }
+    pub fn render<'b>(&'b self, response: &'b ResponseRef, view: &'b str, model: Instance)
+        -> nest_common::interfaces::ApplicationFuture<'b, ()>
+    {
+        self.instance.render(response, view, model)
+    }
+    pub fn setCookie(&self, response: &ResponseRef, name: &str, value: &str,
+        options: &nest_common::CookieSerializeOptions) -> Result<(), String>
+    {
+        self.instance.setCookie(response, name, value, options)
+    }
+    pub fn clearCookie(&self, response: &ResponseRef, name: &str,
+        options: &nest_common::CookieSerializeOptions) -> Result<(), String>
+    {
+        self.instance.clearCookie(response, name, options)
+    }
+    delegate_routes!(
+        get, post, head, delete, put, patch, propfind, proppatch, mkcol,
+        copy, r#move, lock, unlock, all, search, query, options,
+    );
+    pub fn listen<'b>(&'b self, port: impl ToString, host: Option<&'b str>)
+        -> nest_common::interfaces::ApplicationFuture<'b, std::net::SocketAddr>
+    {
+        match parsePort(port) {
+            Ok(port) => self.instance.listen(port, host),
+            Err(error) => Box::pin(async move { Err(error) }),
+        }
+    }
+    pub async fn listenWithCallback(&self, port: impl ToString, host: Option<&str>,
+        callback: impl FnOnce()) -> Result<std::net::SocketAddr, String> {
+        let address = self.listen(port, host).await?;
+        callback();
+        Ok(address)
+    }
+    pub fn end(&self, response: &ResponseRef, message: Option<&str>) -> Result<(), String> {
+        if let Some(message) = message {
+            let mut res = response.lock().unwrap();
+            if let Some(stream) = res.body.as_ref().and_then(|b| b.downcast_ref::<super::DeferredHttpBody>()) {
+                if res.ended { return Err("stream already ended".into()); }
+                if res.headers.keys().any(|key| key.eq_ignore_ascii_case("content-length")) {
+                    return Err("cannot extend a response with committed Content-Length".into());
+                }
+                stream.endWith(message)?;
+                res.ended = true;
+                return Ok(());
+            }
+        }
+        match message {
+            Some(body) => self.instance.reply(response, Some(Arc::new(HttpValue::String(body.to_owned()))), None),
+            None => self.instance.end(response),
+        }
+    }
+}
+impl<S: HttpServer + ?Sized> std::ops::Deref for HttpAdapter<'_, S> {
+    type Target = S;
+    fn deref(&self) -> &S { self.instance }
+}
+impl HttpAdapter<'_, crate::NestApplication> {
+    pub fn useStaticAssets(&self, root: impl AsRef<std::path::Path>, options: super::StaticAssetsOptions)
+        -> Result<(), String>
+    {
+        self.instance.useStaticAssets(root, options).map(|_| ())
+    }
+    pub fn useStaticAssetsWithOptions(&self, mount: super::StaticAssetsMount) -> Result<(), String> {
+        self.useStaticAssets(mount.root, mount.options)
+    }
+    pub fn appendHeader(&self, response: &ResponseRef, name: &str, value: &str) -> Result<(), String> {
+        self.instance.getHttpAdapter().appendHeader(response, name, value)
+    }
+    pub fn mapException(&self, error: crate::HttpError) -> crate::HttpError {
+        self.instance.getHttpAdapter().mapException(error)
+    }
+    pub fn getHeader(&self, response: &ResponseRef, name: &str) -> Option<HttpValue> {
+        let mut values = self.instance.getHttpAdapter().getHeader(response, name)?;
+        if values.len() == 1 && !name.eq_ignore_ascii_case("set-cookie") {
+            return values.pop().map(HttpValue::String);
+        }
+        Some(HttpValue::Array(values.into_iter().map(HttpValue::String).collect()))
+    }
+    /// Mount a fallback under one prefix. Excluded routes are exact patterns
+    /// for all verbs, so a method miss reaches the same exception pipeline.
+    pub fn setNotFoundHandler(
+        &self,
+        handler: Option<nest_common::interfaces::http::HttpFallback>,
+        prefix: Option<&str>,
+        excluded: &[crate::middleware::RouteInfo],
+    ) -> Result<(), String> {
+        use crate::middleware::{RouteInfo, utils::{CompiledRoute, compileExcludedPath}};
+        let prefix = prefix.unwrap_or_default().trim_matches('/');
+        if prefix.is_empty() {
+            return self.instance.setNotFoundHandler(handler);
+        }
+        let Some(handler) = handler else {
+            return self.instance.setMountedFallback(prefix.to_owned(), None);
+        };
+        let adapter = self.instance.getHttpAdapter();
+        let matching = adapter.getRouteMatchingOptions();
+        let path_options = adapter.getSecurityRouteMatchingOptions();
+        let mount = CompiledRoute::new(RouteInfo::new(format!("/{prefix}"), None))?
+            .withMatchingOptions(matching).withPathOptions(path_options);
+        let exclusions = excluded.iter().map(|entry| {
+            let path = format!("/{}", entry.path.trim_start_matches('/'));
+            compileExcludedPath(RouteInfo::new(path, Some("ALL")))
+                .map(|route| route.withMatchingOptions(matching).withPathOptions(path_options))
+        }).collect::<Result<Vec<_>, String>>()?;
+        self.instance.setMountedFallback(prefix.to_owned(), Some(Arc::new(move |request, response| {
+            for route in std::iter::once(&mount).chain(exclusions.iter()) {
+                match route.matches(&request) {
+                    Ok(true) => return handler(request, response),
+                    Ok(false) => continue,
+                    Err(error) => return Box::pin(async move {
+                        Err(nest_common::HttpError::new(400, error))
+                    }),
+                }
+            }
+            Box::pin(async { Ok(()) })
+        })))
+    }
+    /// The Core exception pipeline covers both the prefix and root routes.
+    pub fn setErrorHandler(
+        &self,
+        handler: Option<nest_common::interfaces::http::HttpErrorHandler>,
+        _prefix: Option<&str>,
+    ) -> Result<(), String> {
+        self.instance.setErrorHandler(handler)
+    }
+    pub fn setViewEngine(&self, engine: impl Into<crate::ViewEngine>) -> Result<(), String> {
+        self.instance.setViewEngine(engine).map(|_| ())
+    }
+    pub fn setLocal(&self, key: impl Into<String>, value: impl Into<serde_json::Value>) -> Result<(), String> {
+        self.instance.setLocal(key, value).map(|_| ())
+    }
+    pub fn setBaseViewsDir(&self, dirs: impl Into<crate::ViewDirectories>) -> Result<(), String> {
+        self.instance.setBaseViewsDir(dirs).map(|_| ())
+    }
+    pub fn setCookieSigner(&self, signer: Option<Arc<crate::helpers::cookies::cookie_signer::CookieSigner>>) {
+        self.instance.getConfig().setCookieSigner(signer);
+    }
+}
+/// An adapter and its optional native server, mutable until NestFactory
+/// publishes them to DI. A running router never observes a half-swapped pair.
+pub struct HttpAdapterBinding {
+    pub(crate) instance: Arc<dyn AbstractHttpAdapter>,
+    pub(crate) server: Option<Arc<super::http_server::ServerControl>>,
+}
+impl Default for HttpAdapterBinding {
+    fn default() -> Self { Self::new(crate::NestFactory::createHttpAdapter()) }
+}
+impl HttpAdapterBinding {
+    pub fn new(instance: Arc<dyn AbstractHttpAdapter>) -> Self {
+        Self { instance, server: None }
+    }
+    pub fn setInstance(&mut self, instance: Arc<dyn AbstractHttpAdapter>) -> &mut Self {
+        self.instance = instance;
+        self
+    }
+    pub fn getInstance(&self) -> Arc<dyn AbstractHttpAdapter> { self.instance.clone() }
+    pub fn setHttpServer(&mut self, server: super::http_server::ServerControl) -> &mut Self {
+        self.server = Some(Arc::new(server));
+        self
+    }
+    pub fn getHttpServer(&self) -> Option<Instance> {
+        self.server.clone().map(|value| value as Instance).or_else(|| self.instance.getHttpServer())
+    }
+}
 /// Native typed transport contract. A real HTTP server adapter is separate from core.
 pub type StreamFuture =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>;
@@ -43,6 +270,9 @@ pub use nest_common::interfaces::http::{
 /// A platform-owned server supplies a listener and dispatches parsed requests
 /// through the Core middleware/router/DI pipeline. It owns TLS/IPC and wire I/O.
 pub trait AbstractHttpAdapter: Send + Sync {
+    /// Canonicalize the request once, before security checks, middleware and routing.
+    fn prepareRequest(&self, _request: &mut HttpRequest) -> Result<(), String> { Ok(()) }
+
     /// Transport capability: a memory adapter must not pretend to bind a TCP socket.
     fn supportsNetworkTransport(&self) -> bool {
         false
@@ -54,6 +284,11 @@ pub trait AbstractHttpAdapter: Send + Sync {
     /// False for routers that select by specificity and reject duplicate routes.
     fn isRouteOrderSensitive(&self) -> bool {
         true
+    }
+    /// Only opt in when routing on the unchanged target, with no second
+    /// decoding or normalization of path delimiters. Does not affect CSRF.
+    fn matchesRawMiddlewareTarget(&self) -> bool {
+        false
     }
     fn getRouteMatchingOptions(&self) -> HttpRouteMatchingOptions {
         Default::default()
@@ -88,9 +323,25 @@ pub trait AbstractHttpAdapter: Send + Sync {
     ) -> HttpListenFuture {
         self.listenHttp(target, options, dispatch)
     }
+    /// Called after graph creation, before app.init(). Core allocates the
+    /// listener control for native transports. Platform-owned drivers can
+    /// prepare their own handle here without listening yet.
+    fn initHttpServer(&self, _options: &nest_common::NestApplicationOptions) {}
+    /// Platform parsers may install their middleware here. The native parser
+    /// reads the application registry when a connection is dispatched.
+    fn registerParserMiddleware(&self, _prefix: &str, _rawBody: bool) -> Result<(), String> {
+        Ok(())
+    }
     /// Optional platform-native server handle, e.g. a TLS/IPC listener.
     fn underlyingServer(&self) -> Option<Instance> {
         None
+    }
+    fn getHttpServer(&self) -> Option<Instance> {
+        self.underlyingServer()
+    }
+    /// Route snapshots may be registered again. Overrides must be idempotent.
+    fn normalizePath(&self, path: &str) -> String {
+        path.to_owned()
     }
     /// Publish the immutable resolved route table to the adapter. The Core
     /// dispatcher remains the authority for guards, DI, filters and middleware.
@@ -227,10 +478,10 @@ pub trait AbstractHttpAdapter: Send + Sync {
         options: &crate::helpers::cookies::serialize_cookie::CookieSerializeOptions,
     ) -> Result<(), String> {
         let mut options = options.clone();
-        options.signed = false;
         options.maxAge = Some(0);
         options.expires = Some(0);
-        self.setCookie(response, name, "", &options, None)
+        let header = crate::helpers::cookies::serialize_cookie::serializeCookie(name, "", &options)?;
+        self.appendHeader(response, "set-cookie", &header)
     }
     fn isHeadersSent(&self, response: &ResponseRef) -> bool;
     fn getRequestMethod(&self, request: &HttpRequest) -> String {
@@ -437,6 +688,7 @@ impl AbstractHttpAdapter for MemoryHttpAdapter {
             if res.sent {
                 return Err("headers already sent".into());
             }
+            res.headers.retain(|name, _| !name.eq_ignore_ascii_case("location"));
             res.headers.insert("location".into(), vec![url.into()]);
             res.status = Some(status);
             res.sent = true;
@@ -464,10 +716,11 @@ impl AbstractHttpAdapter for MemoryHttpAdapter {
         if r.sent {
             return Err("headers already sent".into());
         }
-        r.headers
-            .entry(name.to_ascii_lowercase())
-            .or_default()
-            .push(value.into());
+        if let Some((_, values)) = r.headers.iter_mut().find(|(key, _)| key.eq_ignore_ascii_case(name)) {
+            values.push(value.into());
+        } else {
+            r.headers.insert(name.to_ascii_lowercase(), vec![value.into()]);
+        }
         Ok(())
     }
     fn isHeadersSent(&self, response: &ResponseRef) -> bool {
@@ -476,7 +729,7 @@ impl AbstractHttpAdapter for MemoryHttpAdapter {
 }
 
 pub(crate) struct HttpServerRef<'a>(pub &'a dyn AbstractHttpAdapter);
-impl nest_common::interfaces::http::HttpServer for HttpServerRef<'_> {
+impl nest_common::interfaces::http::HttpResponseWriter for HttpServerRef<'_> {
     fn reply(
         &self,
         response: &ResponseRef,

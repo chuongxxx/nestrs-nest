@@ -739,3 +739,58 @@ fn value_decorator_can_reenter_module_without_registry_lock() {
     assert!(rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap());
     worker.join().unwrap();
 }
+
+#[test]
+fn enhancer_metatype_lookup_uses_only_declaring_module_injectables() {
+    use crate::{
+        exceptions::base_exception_filter_context::BaseExceptionFilterContext,
+        guards::guards_context_creator::GuardsContextCreator,
+        interceptors::interceptors_context_creator::InterceptorsContextCreator,
+        pipes::pipes_context_creator::PipesContextCreator,
+    };
+    let module = Module::new::<App>("App");
+    let other = Module::new::<Imported>("Imported");
+    let registration = || ProviderRegistration::class::<Service>("Service", Scope::DEFAULT, None);
+    let token = module.addProvider(registration());
+    assert!(GuardsContextCreator.getInstanceByMetatype(Some(&module), &token).is_none());
+    let expected = module.addInjectable(registration(), None);
+    for host in [None, Some(other.as_ref()), Some(module.as_ref())] {
+        for wrapper in [
+            GuardsContextCreator.getInstanceByMetatype(host, &token),
+            PipesContextCreator.getInstanceByMetatype(host, &token),
+            InterceptorsContextCreator.getInstanceByMetatype(host, &token),
+            BaseExceptionFilterContext.getInstanceByMetatype(host, &token),
+        ] {
+            if host.is_some_and(|m| std::ptr::eq(m, module.as_ref())) {
+                assert!(Arc::ptr_eq(&wrapper.unwrap(), &expected));
+            } else {
+                assert!(wrapper.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn module_exposes_real_reference_and_shared_config_as_values() {
+    use crate::{
+        application_config::ApplicationConfig,
+        injector::{container::NestContainer, module_ref::ModuleRef},
+    };
+    let container = Arc::new(NestContainer::default());
+    let module = Module::new::<App>("App");
+    module.addModuleRef(&container);
+    module.addApplicationConfig(container.applicationConfig());
+    let reference = module
+        .getProviderByKey(&InjectionToken::of::<ModuleRef>())
+        .unwrap();
+    assert!(reference.instance().unwrap().is::<ModuleRef>());
+    let config = module
+        .getProviderByKey(&InjectionToken::of::<ApplicationConfig>())
+        .unwrap();
+    let value = config
+        .instance()
+        .unwrap()
+        .downcast::<ApplicationConfig>()
+        .unwrap();
+    assert!(Arc::ptr_eq(&container.applicationConfig(), &value));
+}

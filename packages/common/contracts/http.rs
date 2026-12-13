@@ -138,18 +138,74 @@ impl RequestExtensions {
 pub struct RequestSession(pub HttpValue);
 /// Cancellation/close signal for the current request (including deferred response bodies).
 #[derive(Clone)]
-pub struct RequestCancellation(Arc<tokio::sync::watch::Sender<bool>>);
+pub struct RequestCancellation(Arc<RequestClose>);
+struct RequestClose {
+    signal: tokio::sync::watch::Sender<bool>,
+    listeners: Mutex<BTreeMap<u64, Box<dyn FnOnce() + Send>>>,
+    next: std::sync::atomic::AtomicU64,
+}
+/// Dropping a subscription removes only this listener. Do not run user
+/// destructors under the lock, as a captured subscription can unsubscribe.
+pub struct CloseSubscription(std::sync::Weak<RequestClose>, u64);
+impl Drop for CloseSubscription {
+    fn drop(&mut self) {
+        if let Some(source) = self.0.upgrade() {
+            let retired = source.listeners.lock().unwrap().remove(&self.1);
+            drop(retired);
+        }
+    }
+}
 impl Default for RequestCancellation {
     fn default() -> Self {
-        Self(Arc::new(tokio::sync::watch::channel(false).0))
+        Self(Arc::new(RequestClose {
+            signal: tokio::sync::watch::channel(false).0,
+            listeners: Mutex::new(BTreeMap::new()),
+            next: Default::default(),
+        }))
     }
 }
 impl RequestCancellation {
     pub fn isCancelled(&self) -> bool {
-        *self.0.borrow()
+        *self.0.signal.borrow()
+    }
+    /// Register synchronous cleanup for the end of the transport lease.
+    /// Never run user code under the listener mutex.
+    pub fn onClose(&self, listener: impl FnOnce() + Send + 'static) {
+        self.register(listener);
+    }
+    pub fn onceClosed(&self, listener: impl FnOnce() + Send + 'static) -> CloseSubscription {
+        CloseSubscription(Arc::downgrade(&self.0), self.register(listener))
+    }
+    fn register(&self, listener: impl FnOnce() + Send + 'static) -> u64 {
+        let mut listeners = self.0.listeners.lock().unwrap();
+        let id = self
+            .0
+            .next
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self.isCancelled() {
+            drop(listeners);
+            listener();
+        } else {
+            listeners.insert(id, Box::new(listener));
+        }
+        id
+    }
+    /// Mirror an earlier socket close into this request. Response completion
+    /// removes the connection listener, including when the connection stays open.
+    pub fn linkCloseSource(&self, source: &Self) {
+        if Arc::ptr_eq(&self.0, &source.0) {
+            return;
+        }
+        let weak = Arc::downgrade(&self.0);
+        let subscription = source.onceClosed(move || {
+            if let Some(request) = weak.upgrade() {
+                drop(RequestLifetime(RequestCancellation(request)));
+            }
+        });
+        self.onClose(move || drop(subscription));
     }
     pub async fn cancelled(&self) {
-        let mut receiver = self.0.subscribe();
+        let mut receiver = self.0.signal.subscribe();
         while !*receiver.borrow_and_update() {
             if receiver.changed().await.is_err() {
                 return;
@@ -161,7 +217,14 @@ impl RequestCancellation {
 pub struct RequestLifetime(RequestCancellation);
 impl Drop for RequestLifetime {
     fn drop(&mut self) {
-        self.0.0.send_replace(true);
+        let close = &self.0.0;
+        if close.signal.send_replace(true) {
+            return;
+        }
+        let listeners = std::mem::take(&mut *close.listeners.lock().unwrap());
+        for listener in listeners.into_values() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(listener));
+        }
     }
 }
 #[derive(Clone)]
@@ -179,6 +242,8 @@ pub struct HttpRequest {
     cancellation: RequestCancellation,
     pub file: Option<HttpValue>,
     pub files: Option<HttpValue>,
+    /// Named upload properties supplied by a transport, matching req[fileKey].
+    pub uploadProperties: BTreeMap<String, HttpValue>,
     pub ip: Option<String>,
     pub rejected: RejectedByPipes,
     /// Trusted adapter/middleware-populated cookies; never populate signedCookies from raw headers.
@@ -190,7 +255,45 @@ pub struct HttpRequest {
     )>,
     pub parsedCookies: std::sync::OnceLock<super::parse_cookie_header::CookieRecord>,
 }
+// A mount belongs to one invocation, never to the shared request or worker thread.
+#[doc(hidden)]
+pub struct RequestMount {
+    pub path: String,
+    pub params: BTreeMap<String, HttpValue>,
+}
+tokio::task_local! {
+    static ACTIVE_MOUNT: Option<(Arc<HttpRequest>,Arc<RequestMount>)>;
+}
 impl HttpRequest {
+    #[doc(hidden)]
+    pub async fn scopeMount<F: std::future::Future>(
+        mount: Option<(Arc<Self>, Arc<RequestMount>)>,
+        future: F,
+    ) -> F::Output {
+        ACTIVE_MOUNT.scope(mount, future).await
+    }
+    fn mountedView(&self) -> Option<Arc<RequestMount>> {
+        ACTIVE_MOUNT
+            .try_with(|current| {
+                current
+                    .as_ref()
+                    .filter(|(request, _)| std::ptr::eq(request.as_ref(), self))
+                    .map(|(_, view)| view.clone())
+            })
+            .ok()
+            .flatten()
+    }
+    pub fn url(&self) -> String {
+        self.mountedView()
+            .map_or_else(|| self.path.clone(), |view| view.path.clone())
+    }
+    pub fn originalUrl(&self) -> &str {
+        &self.path
+    }
+    pub fn mountParams(&self) -> BTreeMap<String, HttpValue> {
+        self.mountedView()
+            .map_or_else(|| self.params.clone(), |view| view.params.clone())
+    }
     pub fn new(method: impl Into<String>, path: impl Into<String>) -> Self {
         Self {
             method: method.into().to_ascii_uppercase(),
@@ -206,6 +309,7 @@ impl HttpRequest {
             cancellation: RequestCancellation::default(),
             file: None,
             files: None,
+            uploadProperties: BTreeMap::new(),
             ip: None,
             rejected: RejectedByPipes::default(),
             cookies: None,

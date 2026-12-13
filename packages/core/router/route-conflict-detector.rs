@@ -27,6 +27,7 @@ enum Segment {
 pub struct RoutePattern {
     variants: Vec<Vec<Segment>>,
     exactTrailing: Vec<bool>,
+    casedSuffix: bool,
 }
 fn expand_groups(path: &str) -> Result<Vec<String>, String> {
     if path.len() > 8192 {
@@ -151,6 +152,9 @@ fn parse_name(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<St
     Ok(name)
 }
 fn parse_segment(segment: &str) -> Result<Segment, String> {
+    parse_segment_for(segment, false)
+}
+fn parse_segment_for(segment: &str, middleware: bool) -> Result<Segment, String> {
     let mut chars = segment.chars().peekable();
     if chars.peek() == Some(&'*') {
         chars.next();
@@ -195,12 +199,12 @@ fn parse_segment(segment: &str) -> Result<Segment, String> {
     if !literal.is_empty() || parts.is_empty() {
         parts.push(Part::Literal(literal));
     }
-    if parts.len() > 64 {
+    if !middleware && parts.len() > 64 {
         return Err("too many parts in segment".into());
     }
     Ok(Segment::Parts(parts))
 }
-fn decode(s: &str) -> Result<String, String> {
+pub(crate) fn decode(s: &str) -> Result<String, String> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -273,6 +277,7 @@ fn match_variant(
     case_sensitive: bool,
     optional_trailing_slash: bool,
     max_param_length: Option<usize>,
+    exclusion: bool,
     budget: &mut usize,
 ) -> Result<Option<BTreeMap<String, HttpValue>>, String> {
     // Static variants do not need a dynamic-programming table.
@@ -369,8 +374,7 @@ fn match_variant(
     }
     let mut cursor = 0;
     let mut captures = BTreeMap::new();
-    let mut param_segment = None;
-    let mut param_length = 0usize;
+    let mut length = super::utils::ParamLength::default();
     for (row, part) in parts.iter().enumerate() {
         match *part {
             PathPart::Text(text) => {
@@ -408,6 +412,9 @@ fn match_variant(
                 }
                 cursor = chosen.expect("reachable capture");
                 let raw = &path[boundaries[start]..boundaries[cursor]];
+                if exclusion && (wildcard || max_param_length.is_none()) {
+                    continue;
+                }
                 // Decode each occurrence before replacing a repeated key. An
                 // invalid percent escape must not be hidden by a later capture
                 // with the same name.
@@ -424,32 +431,185 @@ fn match_variant(
                         // repeated names; a platform may split decoded delimiters
                         // differently. Wildcards are exempt. UTF-16 units match
                         // the upstream maxParamLength contract.
-                        let segment = path[..boundaries[start]].rfind('/');
-                        if segment != param_segment {
-                            param_segment = segment;
-                            param_length = 0;
-                        }
-                        param_length = param_length.saturating_add(decoded.encode_utf16().count());
-                        if param_length > limit {
+                        if length.exceedsMaxParamLength(
+                            path,
+                            boundaries[start],
+                            boundaries[cursor],
+                            &decoded,
+                            limit,
+                        ) {
+                            // The first syntactic alternative already matched.
+                            // Never retry a less restrictive branch for exclusions.
+                            if exclusion {
+                                return Err("excluded parameter exceeds maximum length".into());
+                            }
                             return Ok(None);
                         }
                     }
                     HttpValue::String(decoded)
                 };
-                captures.insert(name.to_owned(), value);
+                if !exclusion {
+                    captures.insert(name.to_owned(), value);
+                }
             }
         }
     }
     Ok(Some(captures))
 }
-fn split_path(path: &str) -> Vec<&str> {
-    let s = path.strip_prefix('/').unwrap_or(path);
-    let s = s.strip_suffix('/').unwrap_or(s);
-    if s.is_empty() {
-        vec![]
-    } else {
-        s.split('/').collect()
+// Conflict diagnostics follow Nest's segment rules, which intentionally
+// differ from the full pattern intersection used for middleware coverage.
+fn split_path(path: &str) -> Vec<PathSegment> {
+    path.split('/')
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            let (kind, value) = if let Some(name) = raw
+                .strip_prefix('*')
+                .or_else(|| raw.strip_prefix("{*")?.strip_suffix('}'))
+            {
+                (SegmentKind::Wildcard, name)
+            } else if let Some(name) = raw.strip_prefix(':') {
+                (SegmentKind::Param, name)
+            } else {
+                (SegmentKind::Literal, raw)
+            };
+            PathSegment {
+                kind,
+                value: value.into(),
+            }
+        })
+        .collect()
+}
+
+#[derive(PartialEq)]
+enum ShapeToken {
+    Text(char),
+    Param,
+    Wildcard,
+    Open,
+    Close,
+}
+fn shape(path: &str) -> Option<Vec<ShapeToken>> {
+    let mut tokens = Vec::new();
+    let mut depth = 0usize;
+    let mut chars = path.chars().peekable();
+    while let Some(ch) = chars.next() {
+        tokens.push(match ch {
+            '\\' => ShapeToken::Text(chars.next()?),
+            ':' | '*' => {
+                parse_name(&mut chars).ok()?;
+                if ch == ':' {
+                    ShapeToken::Param
+                } else {
+                    ShapeToken::Wildcard
+                }
+            }
+            '{' => {
+                depth += 1;
+                ShapeToken::Open
+            }
+            '}' => {
+                depth = depth.checked_sub(1)?;
+                ShapeToken::Close
+            }
+            '?' | '+' | '(' | ')' | '[' | ']' | '!' => return None,
+            _ => ShapeToken::Text(ch),
+        });
     }
+    (depth == 0).then_some(tokens)
+}
+fn comparable(path: &str) -> (String, Vec<Vec<Segment>>) {
+    let fallback = || {
+        (
+            String::new(),
+            vec![
+                split_path(path)
+                    .into_iter()
+                    .map(|item| match item.kind {
+                        SegmentKind::Wildcard => Segment::Wildcard(item.value),
+                        SegmentKind::Param => Segment::Parts(vec![Part::Param(item.value)]),
+                        _ => Segment::Parts(vec![Part::Literal(item.value)]),
+                    })
+                    .collect(),
+            ],
+        )
+    };
+    let Some(tokens) = shape(path) else {
+        return fallback();
+    };
+    if tokens
+        .iter()
+        .filter(|t| matches!(t, ShapeToken::Open))
+        .count()
+        > 6
+    {
+        return fallback();
+    }
+    let Ok(mut pattern) = RoutePattern::compile(path) else {
+        return fallback();
+    };
+    let mut leading = String::from("/");
+    for token in tokens {
+        let ShapeToken::Text(c) = token else { break };
+        if c != '/' || !leading.ends_with('/') {
+            leading.push(c);
+        }
+    }
+    for variant in &mut pattern.variants {
+        variant.retain(|segment| {
+            !matches!(segment, Segment::Parts(parts)
+            if matches!(parts.as_slice(), [Part::Literal(text)] if text.is_empty()))
+        });
+        for segment in variant {
+            if let Segment::Parts(parts) = segment
+                && let Some(Part::Wildcard(name)) = parts.first()
+            {
+                *segment = Segment::Wildcard(name.clone());
+            }
+        }
+    }
+    (leading, pattern.variants)
+}
+fn segments_overlap(a: &Segment, b: &Segment) -> bool {
+    let (Segment::Parts(left), Segment::Parts(right)) = (a, b) else {
+        return true;
+    };
+    match (left.as_slice(), right.as_slice()) {
+        ([Part::Param(_)], _) | (_, [Part::Param(_)]) => true,
+        ([Part::Literal(x)], [Part::Literal(y)]) => x == y,
+        ([Part::Literal(_)], _) | (_, [Part::Literal(_)]) => mixed_paths_overlap(
+            std::slice::from_ref(a),
+            std::slice::from_ref(b),
+            &mut 200_000,
+        ),
+        _ => {
+            fn text(part: Option<&Part>) -> &str {
+                if let Some(Part::Literal(s)) = part {
+                    s
+                } else {
+                    ""
+                }
+            }
+            let (x, y) = (text(left.first()), text(right.first()));
+            let (u, v) = (text(left.last()), text(right.last()));
+            (x.starts_with(y) || y.starts_with(x)) && (u.ends_with(v) || v.ends_with(u))
+        }
+    }
+}
+fn comparable_overlap(a: &(String, Vec<Vec<Segment>>), b: &(String, Vec<Vec<Segment>>)) -> bool {
+    if !a.0.starts_with(&b.0) && !b.0.starts_with(&a.0) {
+        return false;
+    }
+    a.1.iter().any(|left| {
+        b.1.iter().any(|right| {
+            let shorter = if left.len() < right.len() {
+                left
+            } else {
+                right
+            };
+            (left.len() == right.len() || matches!(shorter.last(), Some(Segment::Wildcard(_))))
+                && left.iter().zip(right).all(|(x, y)| segments_overlap(x, y))
+        })
+    })
 }
 // A slash inside a quoted parameter is part of its key, not a path
 // delimiter. Escaped slashes outside names are literal path separators.
@@ -483,8 +643,8 @@ fn split_pattern(path: &str) -> Result<(Vec<String>, bool), String> {
         parts.remove(0);
     }
     // An absent optional group can leave a literal delimiter (e.g.
-    // /hooks/{*path} -> /hooks/). Ordinary route matching remains lenient;
-    // exact security matching must not turn this into /hooks.
+    // /hooks/{*path} -> /hooks/). The literal slash remains required even
+    // when the router accepts an additional optional trailing delimiter.
     let exactTrailing = parts.len() > 1 && parts.last().is_some_and(String::is_empty);
     if parts.last().is_some_and(String::is_empty) {
         parts.pop();
@@ -492,7 +652,39 @@ fn split_pattern(path: &str) -> Result<(Vec<String>, bool), String> {
     Ok((parts, exactTrailing))
 }
 impl RoutePattern {
+    /// Optional groups have already been expanded. A slash starts a new
+    /// segment, so text in the following segment never counts as a suffix.
+    pub fn hasCasedTextAfterParam(&self) -> bool {
+        self.casedSuffix
+    }
+    fn detectCasedSuffix(variants: &[Vec<Segment>]) -> bool {
+        variants.iter().flatten().any(|segment| {
+            let Segment::Parts(parts) = segment else {
+                return false;
+            };
+            let mut after = false;
+            for part in parts {
+                match part {
+                    Part::Param(_) | Part::Wildcard(_) => after = true,
+                    Part::Literal(text) if after && text.to_lowercase() != text.to_uppercase() => {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            false
+        })
+    }
     pub fn compile(path: &str) -> Result<Self, String> {
+        Self::compileFor(path, false)
+    }
+    // Middleware patterns are not inserted into the router conflict graph.
+    // Retain the shared byte, expansion and DP budgets instead of imposing
+    // the graph's per-segment and per-pattern limits on middleware.
+    pub(crate) fn compileMiddleware(path: &str) -> Result<Self, String> {
+        Self::compileFor(path, true)
+    }
+    fn compileFor(path: &str, middleware: bool) -> Result<Self, String> {
         if path.len() > 8192 {
             return Err("route pattern too long".into());
         }
@@ -502,17 +694,18 @@ impl RoutePattern {
         for p in expand_groups(&normalized)? {
             let (parts, trailing) = split_pattern(&p)?;
             exactTrailing.push(trailing);
-            if parts.len() > 128 {
+            if !middleware && parts.len() > 128 {
                 return Err("too many path segments".into());
             }
             variants.push(
                 parts
                     .into_iter()
-                    .map(|part| parse_segment(&part))
+                    .map(|part| parse_segment_for(&part, middleware))
                     .collect::<Result<Vec<_>, _>>()?,
             );
         }
         Ok(Self {
+            casedSuffix: Self::detectCasedSuffix(&variants),
             variants,
             exactTrailing,
         })
@@ -534,6 +727,7 @@ impl RoutePattern {
             return false;
         }
         let union = Self {
+            casedSuffix: sources.iter().any(Self::hasCasedTextAfterParam),
             variants: sources
                 .iter()
                 .flat_map(|s| s.variants.iter().cloned())
@@ -620,15 +814,21 @@ impl RoutePattern {
     ) -> Result<Option<BTreeMap<String, HttpValue>>, String> {
         self.matchesWithOptions(path, case_sensitive, true, None)
     }
-    /// Security exclusions require exact paths, not the router's implicit
-    /// optional trailing delimiter. Adapter param limits are applied to each
-    /// capture before duplicate names can overwrite it.
-    pub(crate) fn matchesExact(
+    pub(crate) fn matchesExclusion(
         &self,
         path: &str,
+        case_sensitive: bool,
+        optional_trailing_slash: bool,
         max_param_length: Option<usize>,
-    ) -> Result<Option<BTreeMap<String, HttpValue>>, String> {
-        self.matchesWithOptions(path, true, false, max_param_length)
+    ) -> Result<bool, String> {
+        self.matchPath(
+            path,
+            case_sensitive,
+            optional_trailing_slash,
+            max_param_length,
+            true,
+        )
+        .map(|matched| matched.is_some())
     }
     pub(crate) fn matchesWithOptions(
         &self,
@@ -636,6 +836,22 @@ impl RoutePattern {
         case_sensitive: bool,
         optional_trailing_slash: bool,
         max_param_length: Option<usize>,
+    ) -> Result<Option<BTreeMap<String, HttpValue>>, String> {
+        self.matchPath(
+            path,
+            case_sensitive,
+            optional_trailing_slash,
+            max_param_length,
+            false,
+        )
+    }
+    fn matchPath(
+        &self,
+        path: &str,
+        case_sensitive: bool,
+        optional_trailing_slash: bool,
+        max_param_length: Option<usize>,
+        exclusion: bool,
     ) -> Result<Option<BTreeMap<String, HttpValue>>, String> {
         let path = path.split('?').next().unwrap_or(path);
         if path.len() > 16384 {
@@ -656,7 +872,7 @@ impl RoutePattern {
         let mut budget = 8_000_000usize;
         for (index, pattern) in self.variants.iter().enumerate() {
             let mut parts = flatten(pattern);
-            if !optional_trailing_slash && self.exactTrailing[index] {
+            if self.exactTrailing[index] {
                 parts.push(PathPart::Slash);
             }
             if let Some(captures) = match_variant(
@@ -666,6 +882,7 @@ impl RoutePattern {
                 case_sensitive,
                 optional_trailing_slash,
                 max_param_length,
+                exclusion,
                 &mut budget,
             )? {
                 return Ok(Some(captures));
@@ -876,16 +1093,10 @@ fn mixed_paths_overlap(a: &[Segment], b: &[Segment], budget: &mut usize) -> bool
 pub struct RouteConflictDetector;
 impl RouteConflictDetector {
     pub fn tokenizePath(rawPath: &str) -> Vec<PathSegment> {
-        if RoutePattern::compile(rawPath).is_err() {
-            return split_path(rawPath)
-                .into_iter()
-                .map(|value| PathSegment {
-                    kind: SegmentKind::Literal,
-                    value: value.into(),
-                })
-                .collect();
+        if shape(rawPath).is_none() || RoutePattern::compile(rawPath).is_err() {
+            return split_path(rawPath);
         }
-        let path = LegacyRouteConverter::tryConvert(rawPath, false);
+        let path = rawPath;
         // Matching expands optional groups into alternatives. Ranking keeps the
         // groups in their original position and marks which parts are optional.
         // For example, :id{.:format} has only one required parameter.
@@ -937,14 +1148,17 @@ impl RouteConflictDetector {
         if let Some((Part::Wildcard(name), _)) = parts.first() {
             return PathSegment {
                 kind: SegmentKind::Wildcard,
-                value: format!("*{name}"),
+                value: name.clone(),
             };
         }
-        let mut required = parts.iter().filter(|(_, optional)| !optional);
+        let all_optional = parts.iter().all(|(_, optional)| *optional);
+        let mut required = parts
+            .iter()
+            .filter(|(_, optional)| all_optional || !optional);
         if let (Some((Part::Param(name), _)), None) = (required.next(), required.next()) {
             return PathSegment {
                 kind: SegmentKind::Param,
-                value: format!(":{name}"),
+                value: name.clone(),
             };
         }
         let mut kind = SegmentKind::Literal;
@@ -959,7 +1173,11 @@ impl RouteConflictDetector {
                     } else {
                         '*'
                     });
-                    value.push_str(name);
+                    if valid_name(name) {
+                        value.push_str(name);
+                    } else {
+                        value.push_str(&serde_json::to_string(name).expect("parameter name"));
+                    }
                 }
             }
         }
@@ -968,44 +1186,11 @@ impl RouteConflictDetector {
         }
         PathSegment { kind, value }
     }
-    fn shape(pattern: &RoutePattern) -> Vec<Vec<Segment>> {
-        let mut v = pattern.variants.clone();
-        for s in v.iter_mut().flatten() {
-            match s {
-                Segment::Wildcard(n) => n.clear(),
-                Segment::Parts(ps) => {
-                    for p in ps {
-                        if let Part::Param(n) | Part::Wildcard(n) = p {
-                            n.clear();
-                        }
-                    }
-                }
-            }
-        }
-        v.sort();
-        v.dedup();
-        v
-    }
     pub fn pathsHaveSameShape(leftPath: &str, rightPath: &str) -> bool {
-        match (
-            RoutePattern::compile(leftPath),
-            RoutePattern::compile(rightPath),
-        ) {
-            (Ok(a), Ok(b)) => Self::shape(&a) == Self::shape(&b),
-            _ => false,
-        }
+        matches!((shape(leftPath),shape(rightPath)), (Some(a),Some(b)) if a == b)
     }
-    /// Intersect the supported pattern languages, including wildcard suffixes
-    /// and mixed literals/parameters. On a pathological state explosion return
-    /// conservative overlap rather than allowing an unsafe duplicate.
     pub fn pathsCanOverlap(leftPath: &str, rightPath: &str) -> bool {
-        let (Ok(a), Ok(b)) = (
-            RoutePattern::compile(leftPath),
-            RoutePattern::compile(rightPath),
-        ) else {
-            return false;
-        };
-        a.overlaps(&b)
+        comparable_overlap(&comparable(leftPath), &comparable(rightPath))
     }
 }
 
@@ -1018,17 +1203,31 @@ impl RouteConflictDetector {
         caseSensitive: bool,
     ) -> Vec<super::interfaces::route_conflict_interface::RouteConflict> {
         use super::interfaces::route_conflict_interface::{RouteConflict, RouteConflictKind};
-        let compiled = routes
-            .iter()
-            .map(|route| {
-                RoutePattern::compile(&route.path).ok().map(|p| {
-                    let p = if caseSensitive { p } else { p.asciiFolded() };
-                    let shape = Self::shape(&p);
-                    (p, shape)
-                })
-            })
-            .collect::<Vec<_>>();
+        let mut compiled = std::collections::HashMap::new();
+        for route in routes {
+            compiled.entry(route.path.as_str()).or_insert_with(|| {
+                if caseSensitive {
+                    comparable(&route.path)
+                } else {
+                    comparable(&route.path.to_lowercase())
+                }
+            });
+        }
         let mut out = vec![];
+        use super::interfaces::resolved_route_interface::HostValue::{Matcher, Pattern};
+        let hosts: Vec<_> = routes.iter().map(|r| r.hostValues()).collect();
+        let same = |x, y| match (x, y) {
+            (Pattern(a), Pattern(b)) => a == b,
+            (Matcher(a), Matcher(b)) => a.sameMatcher(b),
+            _ => false,
+        };
+        let overlap = |x, y| match (x, y) {
+            (Pattern(a), Pattern(b)) => Self::hostsCanOverlap(Some(a), Some(b)),
+            (Matcher(_), Matcher(_)) => true,
+            (Matcher(m), Pattern(h)) | (Pattern(h), Matcher(m)) => {
+                Self::regExpCanMatchHost(m, Some(h))
+            }
+        };
         for (i, a) in routes.iter().enumerate() {
             for (j, b) in routes.iter().enumerate().skip(i + 1) {
                 if !a.method.eq_ignore_ascii_case(&b.method)
@@ -1037,36 +1236,41 @@ impl RouteConflictDetector {
                 {
                     continue;
                 }
-                let same_host_matcher = match (&a.hostMatcher, &b.hostMatcher) {
-                    (Some(a), Some(b)) => a.sameMatcher(b),
-                    _ => false,
-                };
-                // Do not invent a conflict for two opaque regex predicates: no static proof
-                // of their intersection exists. Same matcher identity is a valid proof.
-                if a.hostMatcher.is_some() || b.hostMatcher.is_some() {
-                    if !same_host_matcher {
-                        continue;
-                    }
-                } else if !Self::hostsCanOverlap(a.host.as_deref(), b.host.as_deref()) {
-                    continue;
-                }
                 if !Self::versionsCanOverlap(&a.version, &b.version, versioningOptions) {
                     continue;
                 }
-                let (Some((left, left_shape)), Some((right, right_shape))) =
-                    (&compiled[i], &compiled[j])
-                else {
-                    continue;
+                let (overlaps, same_hosts) = match (&hosts[i], &hosts[j]) {
+                    (None, None) => (true, true),
+                    (Some(left), Some(right)) => (
+                        left.iter().any(|&x| right.iter().any(|&y| overlap(x, y))),
+                        left.iter().all(|&x| right.iter().any(|&y| same(x, y)))
+                            && right.iter().all(|&y| left.iter().any(|&x| same(x, y))),
+                    ),
+                    _ => (true, false),
                 };
-                if !left.overlaps(right) {
+                if !overlaps {
                     continue;
                 }
+                if !comparable_overlap(&compiled[a.path.as_str()], &compiled[b.path.as_str()]) {
+                    continue;
+                }
+                let same_path = a.path == b.path
+                    || (!caseSensitive && a.path.to_lowercase() == b.path.to_lowercase());
                 let identical = a.method.eq_ignore_ascii_case(&b.method)
-                    && (same_host_matcher
-                        || Self::hostsHaveSameShape(a.host.as_deref(), b.host.as_deref()))
-                    && (versioningOptions.is_none_or(|v| v.strategy.is_uri())
-                        || a.version == b.version)
-                    && left_shape == right_shape;
+                    && same_path
+                    && same_hosts
+                    && Self::versionsAreIdentical(&a.version, &b.version, versioningOptions);
+                let label = |route: &super::interfaces::resolved_route_interface::ResolvedRoute| {
+                    match &route.instanceWrapper {
+                        Some(wrapper) => format!("{}#{}", wrapper.name, route.methodName),
+                        None => route.controllerName.as_ref().map_or_else(
+                            || route.methodName.clone(),
+                            |name| format!("{}#{}", name, route.methodName),
+                        ),
+                    }
+                };
+                let winner = label(a);
+                let shadowed = label(b);
                 out.push(RouteConflict {
                     winner: i,
                     shadowed: j,
@@ -1077,24 +1281,57 @@ impl RouteConflictDetector {
                     },
                     path: if identical {
                         crate::errors::messages::DUPLICATE_ROUTE_MESSAGE(
-                            &a.method,
-                            &a.path,
-                            &a.methodName,
-                            &b.methodName,
+                            &a.method, &a.path, &winner, &shadowed,
                         )
                     } else {
                         crate::errors::messages::SHADOWED_ROUTE_MESSAGE(
-                            &a.method,
-                            &b.path,
-                            &b.methodName,
-                            &a.path,
-                            &a.methodName,
+                            &a.method, &b.path, &shadowed, &a.path, &winner,
                         )
                     },
                 });
             }
         }
         out
+    }
+    fn regExpCanMatchHost(
+        matcher: &super::interfaces::resolved_route_interface::HostMatcher,
+        host: Option<&str>,
+    ) -> bool {
+        let Some(host) = host.filter(|s| !s.is_empty()) else {
+            return true;
+        };
+        // A failed custom matcher cannot establish disjointness.
+        let test = |name: &str| !matches!(matcher.matches(name), Ok(None));
+        if test(host) {
+            return true;
+        }
+        let Ok(variants) = expand_groups(host) else {
+            return test(&host.to_lowercase());
+        };
+        variants.into_iter().any(|variant| {
+            let mut name = String::new();
+            match parse_segment(&variant) {
+                Ok(Segment::Wildcard(key)) => name = format!("*{key}"),
+                Ok(Segment::Parts(parts)) => {
+                    for part in parts {
+                        match part {
+                            Part::Literal(text) => name.push_str(&text),
+                            Part::Param(key) => {
+                                name.push(':');
+                                name.push_str(&key);
+                            }
+                            Part::Wildcard(key) => {
+                                name.push('*');
+                                name.push_str(&key);
+                            }
+                        }
+                    }
+                }
+                Err(_) => name = variant,
+            }
+            let folded = name.to_lowercase();
+            folded != host && test(&folded)
+        })
     }
     fn hostsHaveSameShape(a: Option<&str>, b: Option<&str>) -> bool {
         match (a.filter(|s| !s.is_empty()), b.filter(|s| !s.is_empty())) {
@@ -1132,6 +1369,20 @@ impl RouteConflictDetector {
             &format!("/{}", b.to_ascii_lowercase()),
         )
     }
+    fn versionsAreIdentical(
+        left: &Option<Vec<Option<String>>>,
+        right: &Option<Vec<Option<String>>>,
+        options: Option<&crate::application_config::VersioningOptions>,
+    ) -> bool {
+        if options.is_none_or(|v| v.strategy.is_uri()) {
+            return true;
+        }
+        match (left, right) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.len() == b.len() && a.iter().all(|v| b.contains(v)),
+            _ => false,
+        }
+    }
     fn versionsCanOverlap(
         left: &Option<Vec<Option<String>>>,
         right: &Option<Vec<Option<String>>>,
@@ -1155,13 +1406,22 @@ impl RouteConflictDetector {
             .into_iter()
             .filter(|c| {
                 c.kind != super::interfaces::route_conflict_interface::RouteConflictKind::Shadow
-                    || declarationOrder[c.winner] < declarationOrder[c.shadowed]
+                    || declarationOrder.get(c.winner) < declarationOrder.get(c.shadowed)
             })
             .collect()
     }
     pub fn handle(
         conflicts: &[super::interfaces::route_conflict_interface::RouteConflict],
         policy: Option<crate::application_config::RouteConflictPolicy>,
+    ) -> Result<(), String> {
+        Self::handleWithLogger(conflicts, policy, |message| {
+            nest_common::Logger::new("RouterExplorer").warn(message);
+        })
+    }
+    pub fn handleWithLogger(
+        conflicts: &[super::interfaces::route_conflict_interface::RouteConflict],
+        policy: Option<crate::application_config::RouteConflictPolicy>,
+        mut warn: impl FnMut(&str),
     ) -> Result<(), String> {
         use crate::application_config::RouteConflictPolicyLevel;
         let Some(policy) = policy else {
@@ -1171,7 +1431,7 @@ impl RouteConflictDetector {
         for conflict in conflicts {
             match policy.level(conflict.kind) {
                 RouteConflictPolicyLevel::Off => {}
-                RouteConflictPolicyLevel::Warn => eprintln!("{}", conflict.path),
+                RouteConflictPolicyLevel::Warn => warn(&conflict.path),
                 RouteConflictPolicyLevel::Error => errors.push(conflict.path.clone()),
             }
         }

@@ -1,6 +1,6 @@
 [package]
 name = "nestrs-common"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT"
@@ -12,11 +12,11 @@ name = "nest_common"
 path = "index.rs"
 
 [dependencies]
-nest-macros = { package = "nestrs-nest-macros", path = "../../../nestrs-nest-macros", version = "0.2.0" }
+nest-macros = { package = "nestrs-nest-macros", path = "../../../nestrs-nest-macros", version = "0.2.2" }
 hmac = "=0.12.1"
 sha2 = "=0.10.9"
 base64 = "=0.22.1"
-tokio = { version = "1.47.1", features = ["sync"] }
+tokio = { version = "1.47.1", features = ["sync", "rt"] }
 chrono = { version = "0.4", features = ["serde"] }
 futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
 getrandom = "0.3"

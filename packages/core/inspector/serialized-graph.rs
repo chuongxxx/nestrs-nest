@@ -71,8 +71,66 @@ impl SerializedGraph {
         s.edges.insert(edge.id.clone(), edge.clone());
         edge
     }
-    pub(crate) fn replaceHttpEntrypoints(&self, entries: Vec<(String, Entrypoint)>) {
+    pub(crate) fn replaceHttpEntrypoints(
+        &self, mut entries: Vec<(String, Entrypoint)>,
+        container: &crate::injector::container::NestContainer,
+        configs: &crate::middleware::container::ModuleConfigurations,
+    ) {
+        use crate::middleware::MiddlewareEntry;
+        let mut nodes = std::collections::BTreeMap::new();
+        for (key, configs) in configs {
+            let Some(module) = container.getModuleByKey(key) else { continue };
+            for (ci, config) in configs.iter().enumerate() {
+                for (mi, item) in config.middleware.iter().enumerate() {
+                    let name = match item {
+                        MiddlewareEntry::Bound {name,..} => name.clone(),
+                        _ => format!("middleware-{ci}-{mi}"),
+                    };
+                    let wrapper = match item.unbound() {
+                        MiddlewareEntry::Provider{token,wrapper,..} =>
+                            wrapper.clone().or_else(|| module.getProviderByKey(token)),
+                        _ => None,
+                    };
+                    let identity = wrapper.as_ref().map(|w|w.id().to_owned())
+                        .unwrap_or_else(||format!("{ci}:{mi}"));
+                    let id = format!("middleware:{}:{identity}",module.id());
+                    nodes.entry(id.clone()).or_insert_with(|| Node {
+                        id:id.clone(),label:name.clone(),parent:Some(module.id().into()),
+                        metadata:NodeMetadata::Class(Box::new(ClassNode {
+                            kind:"middleware".into(),sourceModuleName:module.name().into(),
+                            durable:wrapper.as_ref().is_some_and(|w|w.isDependencyTreeDurable()),
+                            is_static:wrapper.as_ref().is_none_or(|w|w.isDependencyTreeStatic()),
+                            transient:wrapper.as_ref().is_some_and(|w|w.isTransient()),
+                            exported:false, scope:wrapper.as_ref().map_or(Scope::DEFAULT,|w|w.scope()),
+                            token:wrapper.as_ref().map_or_else(||InjectionToken::named(&name),|w|w.token.clone()),
+                            subtype:None,initTime:wrapper.as_ref().and_then(|w|w.initTime()).map(|t|t.as_millis().min(u64::MAX as u128) as u64),
+                            global:false,internal:false,enhancers:vec![],
+                        })),
+                    });
+                    let mut seen = std::collections::HashSet::new();
+                    for mount in &config.forRoutes {
+                        let info=mount.logical.as_deref().unwrap_or_else(||mount.routeInfo());
+                        if !seen.insert((&info.path,&info.method,&info.version)){continue;}
+                        let metadata=V::Object([
+                            ("key".into(),V::String(info.path.clone())),
+                            ("path".into(),V::String(info.path.clone())),
+                            ("requestMethod".into(),V::String(info.method.clone().unwrap_or_else(||"ALL".into()))),
+                            ("version".into(),info.version.as_ref().map_or(V::Null,|versions|V::Array(versions.iter().map(|v|v.clone().map_or(V::Null,V::String)).collect()))),
+                        ].into());
+                        entries.push((id.clone(),Entrypoint {
+                            id:Some(format!("{id}:{ci}:{mi}:{}",seen.len())),kind:"middleware".into(),
+                            methodName:"use".into(),className:name.clone(),classNodeId:id.clone(),
+                            key:info.path.clone(),metadata,
+                        }));
+                    }
+                }
+            }
+        }
+        // Replace the entire generated slice in one publication after registration succeeds.
         let mut s = self.state.write().unwrap();
+        s.nodes.retain(|id,_|!id.starts_with("middleware:"));
+        s.entrypoints.retain(|id,_|!id.starts_with("middleware:"));
+        s.nodes.extend(nodes);
         for list in s.entrypoints.values_mut() {
             list.retain(|e| e.kind != "http-endpoint");
         }
@@ -83,10 +141,7 @@ impl SerializedGraph {
     }
     pub fn insertEntrypoint(&self, definition: Entrypoint, parentId: &str) {
         let mut state = self.state.write().unwrap();
-        Self::upsertEntrypoint(
-            state.entrypoints.entry(parentId.into()).or_default(),
-            definition,
-        );
+        state.entrypoints.entry(parentId.into()).or_default().push(definition);
     }
     fn upsertEntrypoint(entries: &mut Vec<Entrypoint>, definition: Entrypoint) {
         if let Some(id) = definition.id.as_ref()
@@ -101,29 +156,18 @@ impl SerializedGraph {
     }
     pub fn insertOrphanedEnhancer(&self, entry: OrphanedEnhancerDefinition) {
         let mut state = self.state.write().unwrap();
-        if !state.extras.orphanedEnhancers.contains(&entry) {
-            state.extras.orphanedEnhancers.push(entry);
-        }
+        state.extras.orphanedEnhancers.push(entry);
     }
     pub fn insertAttachedEnhancer(&self, nodeId: &str) {
         let mut s = self.state.write().unwrap();
-        if let Some(Node {
-            metadata: NodeMetadata::Class(m),
-            ..
-        }) = s.nodes.get_mut(nodeId)
-        {
-            m.global = true;
+        // GraphInspector marks the selected class global and records the
+        // attachment atomically since getNodeById returns an owned snapshot.
+        if let Some(Node { metadata: NodeMetadata::Class(class), .. }) = s.nodes.get_mut(nodeId) {
+            class.global = true;
         }
-        if !s
-            .extras
-            .attachedEnhancers
-            .iter()
-            .any(|e| e.nodeId == nodeId)
-        {
-            s.extras.attachedEnhancers.push(AttachedEnhancerDefinition {
-                nodeId: nodeId.into(),
-            });
-        }
+        s.extras.attachedEnhancers.push(AttachedEnhancerDefinition {
+            nodeId: nodeId.into(),
+        });
     }
     pub fn appendEnhancer(&self, id: &str, entry: EnhancerNode) {
         if let Some(Node {
@@ -143,6 +187,11 @@ impl SerializedGraph {
     }
     pub(crate) fn publish(&self, mut state: SerializedGraphJson) {
         let mut current = self.state.write().unwrap();
+        for (id, node) in &current.nodes {
+            if id.starts_with("middleware:") && node.parent.as_ref().is_some_and(|p|state.nodes.contains_key(p)) {
+                state.nodes.insert(id.clone(),node.clone());
+            }
+        }
         for (parent, entries) in std::mem::take(&mut current.entrypoints) {
             let target = state.entrypoints.entry(parent).or_default();
             for entry in entries {
@@ -195,7 +244,11 @@ impl SerializedGraph {
     }
     fn generateUuidByEdgeDefinition(edge: &Edge, s: &SerializedGraphJson) -> String {
         // Graph-local collision handling: clearing a global registry cannot disturb concurrent apps.
-        let key = format!("{}:{}:{:?}", edge.source, edge.target, edge.metadata);
+        let key = nest_common::contracts::streaming_body::json(&obj([
+            ("source", v(&edge.source)),
+            ("target", v(&edge.target)),
+            ("metadata", edge_metadata(edge.metadata.clone())),
+        ])).expect("edge metadata contains only finite JSON scalars");
         for n in 0u64.. {
             let value = if n == 0 {
                 key.clone()
@@ -279,45 +332,7 @@ impl SerializedGraph {
             .edges
             .into_iter()
             .map(|(id, e)| {
-                let m = match e.metadata {
-                    EdgeMetadata::ModuleToModule(m) => obj([
-                        ("type", v("module-to-module")),
-                        ("sourceModuleName", v(&m.common.sourceModuleName)),
-                        ("targetModuleName", v(&m.common.targetModuleName)),
-                    ]),
-                    EdgeMetadata::ClassToClass(m) => obj([
-                        ("type", v("class-to-class")),
-                        ("sourceModuleName", v(&m.common.sourceModuleName)),
-                        ("targetModuleName", v(&m.common.targetModuleName)),
-                        ("sourceClassName", v(&m.sourceClassName)),
-                        ("targetClassName", v(&m.targetClassName)),
-                        (
-                            "sourceClassToken",
-                            token(&m.sourceClassToken, &m.sourceClassName),
-                        ),
-                        (
-                            "targetClassToken",
-                            token(&m.targetClassToken, &m.targetClassName),
-                        ),
-                        (
-                            "injectionType",
-                            v(match m.injectionType {
-                                InjectionType::Constructor => "constructor",
-                                InjectionType::Property => "property",
-                                InjectionType::Decorator => "decorator",
-                            }),
-                        ),
-                        (
-                            "keyOrIndex",
-                            match m.keyOrIndex {
-                                Some(KeyOrIndex::Key(k)) => v(&k),
-                                Some(KeyOrIndex::Index(i)) => V::Number(i as f64),
-                                None => V::Null,
-                            },
-                        ),
-                        ("internal", V::Bool(m.internal)),
-                    ]),
-                };
+                let m = edge_metadata(e.metadata);
                 (
                     id,
                     obj([
@@ -432,7 +447,7 @@ impl SerializedGraph {
                 },
             )])
         });
-        crate::router::streaming_body::json(&obj([
+        let mut graph = nest_common::contracts::json_value::to_json(&obj([
             ("nodes", V::Object(nodes)),
             ("edges", V::Object(edges)),
             ("entrypoints", V::Object(entrypoints)),
@@ -447,7 +462,13 @@ impl SerializedGraph {
             ),
             ("metadata", metadata),
         ]))
-        .expect("graph contains finite JSON values")
+        .expect("graph contains finite JSON values");
+        if let Some(fields) = graph.as_object_mut()
+            && fields.get("metadata").is_some_and(serde_json::Value::is_null)
+        {
+            fields.remove("metadata");
+        }
+        serde_json::to_string_pretty(&graph).expect("graph is JSON")
     }
 }
 fn obj<const N: usize>(values: [(&str, V); N]) -> V {
@@ -473,5 +494,48 @@ fn normalize_graph_value(value: &mut V) {
         V::Array(values) => values.iter_mut().for_each(normalize_graph_value),
         V::Object(values) => values.values_mut().for_each(normalize_graph_value),
         _ => {}
+    }
+}
+
+fn edge_metadata(metadata: EdgeMetadata) -> V {
+    match metadata {
+        EdgeMetadata::ModuleToModule(m) => obj([
+            ("type", v("module-to-module")),
+            ("sourceModuleName", v(&m.common.sourceModuleName)),
+            ("targetModuleName", v(&m.common.targetModuleName)),
+        ]),
+        EdgeMetadata::ClassToClass(m) => obj([
+            ("type", v("class-to-class")),
+            ("sourceModuleName", v(&m.common.sourceModuleName)),
+            ("targetModuleName", v(&m.common.targetModuleName)),
+            ("sourceClassName", v(&m.sourceClassName)),
+            ("targetClassName", v(&m.targetClassName)),
+            (
+                "sourceClassToken",
+                token(&m.sourceClassToken, &m.sourceClassName),
+            ),
+            (
+                "targetClassToken",
+                token(&m.targetClassToken, &m.targetClassName),
+            ),
+            (
+                "injectionType",
+                v(match m.injectionType {
+                    InjectionType::Constructor => "constructor",
+                    InjectionType::Property => "property",
+                    InjectionType::Decorator => "decorator",
+                }),
+            ),
+            (
+                "keyOrIndex",
+                match m.keyOrIndex {
+                    Some(KeyOrIndex::Key(k)) => v(&k),
+                    Some(KeyOrIndex::Symbol(id)) => v(&format!("Symbol({id})")),
+                    Some(KeyOrIndex::Index(i)) => V::Number(i as f64),
+                    None => V::Null,
+                },
+            ),
+            ("internal", V::Bool(m.internal)),
+        ]),
     }
 }

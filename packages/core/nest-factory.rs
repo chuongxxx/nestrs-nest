@@ -6,7 +6,7 @@ use crate::{
         instance_loader::InstanceLoader,
     },
     interfaces::{
-        module_definition_interface::ModuleDefinition, module_override_interface::ModuleOverride,
+        module_definition_interface::{IntoModuleDefinition, ModuleDefinition}, module_override_interface::ModuleOverride,
     },
     nest_application_context::NestApplicationContext,
     scanner::DependenciesScanner,
@@ -33,18 +33,53 @@ pub struct BootstrapOverrides {
 }
 #[derive(Clone)]
 pub struct NestFactoryOptions {
+    /// Abort on initialization failure by default, as in NestJS.
+    pub abortOnError: bool,
+    /// Optional integration loader. It must not open broker connections.
+    pub microservicesLoader: Option<Arc<dyn Fn() -> crate::adapters::StreamFuture + Send + Sync>>,
+    pub moduleLoaders: crate::NativeModuleLoaders,
+    /// Explicit Nest-style process-wide configuration. context.logger remains
+    /// the isolated sink for applications sharing an embedded host.
+    pub logger: Option<Arc<dyn nest_common::LoggerService>>,
+    pub forceConsole: bool,
+    pub bufferLogs: bool,
     pub context: ContextOptions,
     pub workers: usize,
     pub cookies: Option<crate::helpers::cookies::cookie_signer::CookieOptions>,
+    pub cors: nest_common::CorsSetting,
+    pub bodyParser: bool,
+    pub rawBody: bool,
+    pub routeConflictPolicy: Option<nest_common::RouteConflictPolicy>,
+    pub routeResolutionStrategy: Option<nest_common::RouteResolutionStrategy>,
     pub overrides: Vec<ModuleOverride>,
+}
+impl NestFactoryOptions {
+    /// NestJS CLI-style startup. Initialization errors can abort the process.
+    pub fn standalone() -> Self {
+        Self::default()
+    }
+    pub fn embedded() -> Self {
+        Self { abortOnError: false, ..Self::default() }
+    }
 }
 impl Default for NestFactoryOptions {
     fn default() -> Self {
         Self {
+            abortOnError: true,
+            microservicesLoader: None,
+            moduleLoaders: Default::default(),
+            logger: None,
+            forceConsole: false,
+            bufferLogs: false,
             context: ContextOptions::default(),
             workers: std::thread::available_parallelism().map_or(1, usize::from),
             overrides: Vec::new(),
             cookies: None,
+            cors: Default::default(),
+            bodyParser: true,
+            rawBody: false,
+            routeConflictPolicy: None,
+            routeResolutionStrategy: None,
         }
     }
 }
@@ -151,24 +186,27 @@ where
 pub struct NestFactoryStatic;
 pub type NestFactory = NestFactoryStatic;
 impl NestFactoryStatic {
+    pub fn setAbortOnError(options: &mut NestFactoryOptions, enabled: bool) {
+        options.abortOnError = enabled;
+    }
     /// Construct providers and apply test overrides before initialization hooks.
-    pub async fn compileModule(
-        module: &IEntryNestModule,
+    pub async fn compileModule<Kind>(
+        module: impl IntoModuleDefinition<Kind>,
         options: NestFactoryOptions,
         overrides: BootstrapOverrides,
     ) -> Result<NestApplicationContext, String> {
-        let definition = module.clone();
+        let definition = ModuleDefinition::from_import(module);
         owned_bootstrap(
             async move { Self::initializeWithOverrides(&definition, options, None, overrides).await },
             |context| async move { let _ = context.close(None).await; },
         ).await
     }
 
-    pub async fn createApplicationContext(
-        module: &IEntryNestModule,
+    pub async fn createApplicationContext<Kind>(
+        module: impl IntoModuleDefinition<Kind>,
         options: NestFactoryOptions,
     ) -> Result<NestApplicationContext, String> {
-        let definition = module.clone();
+        let definition = ModuleDefinition::from_import(module);
         owned_bootstrap(
             async move { Self::create_context_inner(&definition, options).await },
             |context| async move {
@@ -198,14 +236,26 @@ impl NestFactoryStatic {
         cleanup_guard.disarm();
         Ok(app)
     }
-    pub async fn create(
-        module: &IEntryNestModule,
+    pub async fn create<Kind>(
+        module: impl IntoModuleDefinition<Kind>,
         options: NestFactoryOptions,
         adapter: Arc<dyn crate::adapters::AbstractHttpAdapter>,
     ) -> Result<crate::nest_application::NestApplication, String> {
-        let definition = module.clone();
+        Self::createWithAdapter(module, options, crate::HttpAdapterBinding::new(adapter)).await
+    }
+    pub async fn createWithAdapter<Kind>(
+        module: impl IntoModuleDefinition<Kind>,
+        options: NestFactoryOptions,
+        binding: crate::HttpAdapterBinding,
+    ) -> Result<crate::nest_application::NestApplication, String> {
+        if binding.server.is_some() && (binding.instance.ownsHttpServer()
+            || !binding.instance.supportsNetworkTransport() || binding.instance.getHttpServer().is_some())
+        {
+            return Err("native server requires an adapter using the Core transport".into());
+        }
+        let definition = ModuleDefinition::from_import(module);
         owned_bootstrap(
-            async move { Self::create_http_inner(&definition, options, adapter).await },
+            async move { Self::create_http_inner(&definition, options, binding).await },
             |app| async move {
                 let _ = app.close().await;
             },
@@ -215,20 +265,50 @@ impl NestFactoryStatic {
     async fn create_http_inner(
         module: &IEntryNestModule,
         options: NestFactoryOptions,
-        adapter: Arc<dyn crate::adapters::AbstractHttpAdapter>,
+        binding: crate::HttpAdapterBinding,
     ) -> Result<crate::nest_application::NestApplication, String> {
+        let crate::HttpAdapterBinding { instance: adapter, server } = binding;
+        let http_options = nest_common::NestApplicationOptions {
+            cookies: options.cookies.clone(),
+            cors: options.cors.clone(),
+            bodyParser: options.bodyParser,
+            rawBody: options.rawBody,
+            routeConflictPolicy: options.routeConflictPolicy,
+            routeResolutionStrategy: options.routeResolutionStrategy,
+            ..Default::default()
+        };
+        let loader = options.microservicesLoader.clone();
+        let modules = options.moduleLoaders.clone();
+        let abort_on_error = options.abortOnError;
         let context = Self::initializeWithAdapter(module, options, Some(adapter.clone())).await?;
-        Ok(crate::nest_application::NestApplication::new(
-            context, adapter,
-        ))
+        let mut cleanup = BootstrapCleanup::new(Some(adapter.clone()));
+        cleanup.set(context.clone());
+        let result = crate::helpers::rethrow::invoke_callback(|| async {
+            let app = crate::nest_application::NestApplication::newWithOptions(
+                context.clone(), adapter.clone(), http_options, server, modules, loader.clone(),
+            );
+            app.preloadLazyPackages(loader).await;
+            app
+        }).await;
+        if let Err(error) = &result {
+            Self::cleanupFailedBootstrap(context.container(), &context).await;
+            let _ = crate::helpers::rethrow::invoke_callback(|| adapter.beforeClose()).await;
+            let _ = crate::helpers::rethrow::invoke_callback(|| adapter.close()).await;
+            Self::handleInitializationError(context.container(), error);
+            if abort_on_error {
+                std::process::abort();
+            }
+        }
+        cleanup.disarm();
+        result
     }
     /// Create a standalone microservice around a caller-supplied native driver.
-    pub async fn createMicroservice(
-        module: &IEntryNestModule,
+    pub async fn createMicroservice<Kind>(
+        module: impl IntoModuleDefinition<Kind>,
         options: NestFactoryOptions,
         driver: Arc<dyn crate::NativeTransport>,
     ) -> Result<crate::NativeMicroservice, String> {
-        let definition = module.clone();
+        let definition = ModuleDefinition::from_import(module);
         owned_bootstrap(
             async move {
                 let context = Self::initialize(&definition, options).await?;
@@ -247,11 +327,14 @@ impl NestFactoryStatic {
         .await
     }
     /// Native HTTP factory, keeping the same scanner/container/application flow.
-    pub async fn createHttp(
-        module: &IEntryNestModule,
+    pub async fn createHttp<Kind>(
+        module: impl IntoModuleDefinition<Kind>,
         options: NestFactoryOptions,
     ) -> Result<crate::NestApplication, String> {
-        Self::create(module, options, Arc::new(crate::adapters::HyperHttpAdapter)).await
+        Self::create(module, options, Self::createHttpAdapter()).await
+    }
+    pub fn createHttpAdapter() -> Arc<dyn crate::adapters::AbstractHttpAdapter> {
+        Arc::new(crate::adapters::HyperHttpAdapter)
     }
     pub(crate) async fn initialize(
         module: &IEntryNestModule,
@@ -266,13 +349,32 @@ impl NestFactoryStatic {
     ) -> Result<NestApplicationContext, String> {
         Self::initializeWithOverrides(module, options, adapter, BootstrapOverrides::default()).await
     }
+    fn registerLoggerConfiguration(options: &mut NestFactoryOptions) {
+        if let Some(logger) = options.logger.clone() {
+            nest_common::Logger::overrideLogger(Some(logger));
+        } else if options.forceConsole {
+            nest_common::Logger::overrideLogger(Some(Arc::new(nest_common::ConsoleLogger::new(
+                nest_common::ConsoleLoggerOptions { forceConsole: true, ..Default::default() },
+            ))));
+        } else if !options.bufferLogs {
+            return;
+        }
+        // One buffer for framework and provider messages keeps their original order.
+        options.context.logger.sink = Some(NestApplicationContext::commonSink());
+        if options.bufferLogs || options.context.logger.bufferLogs {
+            options.context.logger.bufferLogs = false;
+            nest_common::Logger::attachBuffer();
+        }
+    }
     async fn initializeWithOverrides(
         module: &IEntryNestModule,
-        options: NestFactoryOptions,
+        mut options: NestFactoryOptions,
         adapter: Option<Arc<dyn crate::adapters::AbstractHttpAdapter>>,
         overrides: BootstrapOverrides,
     ) -> Result<NestApplicationContext, String> {
+        Self::registerLoggerConfiguration(&mut options);
         let container = Arc::new(NestContainer::new(None, options.context.clone()));
+        let abort_on_error = options.abortOnError;
         let mut cleanup = BootstrapCleanup::new(adapter.clone());
         let result = Self::initialize_container(
             module,
@@ -300,6 +402,9 @@ impl NestFactoryStatic {
                 }
             }
             Self::handleInitializationError(&container, error);
+            if abort_on_error {
+                std::process::abort();
+            }
         }
         cleanup.disarm();
         result
@@ -357,7 +462,8 @@ impl NestFactoryStatic {
                 return Err(error);
             }
         };
-        let cleanup_context = NestApplicationContext::new_for_bootstrap(container.clone(), root);
+        let mut cleanup_context = NestApplicationContext::new_for_bootstrap(container.clone(), root);
+        cleanup_context.abortOnError = options.abortOnError;
         cleanup.set(cleanup_context.clone());
         for entry in overrides.providers {
             if let Err(error) =

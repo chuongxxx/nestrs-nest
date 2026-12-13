@@ -8,6 +8,12 @@ use crate::inspector::{
 use std::sync::Arc;
 #[test]
 fn partial_graph_contains_cause_and_snapshot() {
+    let graph = crate::inspector::SerializedGraph::new();
+    let metadata = SerializedGraphMetadata { cause: GraphCause::Unknown { error: "incomplete".into() }};
+    graph.set_status(SerializedGraphStatus::Partial);
+    graph.set_metadata(metadata.clone());
+    assert_eq!(graph.toJSON().status, SerializedGraphStatus::Partial);
+    assert_eq!(graph.toJSON().metadata, Some(metadata));
     let c = Arc::new(NestContainer::default());
     let i = GraphInspector::new(c.clone());
     let cause = GraphCause::Unknown {

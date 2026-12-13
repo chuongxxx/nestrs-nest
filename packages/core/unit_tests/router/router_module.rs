@@ -42,12 +42,12 @@ fn register_returns_dynamic_module_with_original_routes_value() {
     );
 }
 #[test]
-fn rejects_conflicting_mount_paths_for_same_module() {
+fn explicit_reject_policy_rejects_conflicting_mount_paths_for_same_module() {
     assert!(
-        RouterModule::register(&vec![
+        RouterModule::register_with_policy(&vec![
             entry::<Parent>("a", vec![]),
             entry::<Parent>("b", vec![])
-        ])
+        ], crate::router::router_module::MountConflictPolicy::Reject)
         .is_err()
     );
 }

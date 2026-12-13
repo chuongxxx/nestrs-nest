@@ -110,13 +110,11 @@ impl DiscoveryService {
         let _graph = container.tryGraphRead()?;
         let live = container.values();
         let selected = modules.map(|modules| {
+            let live_ids: std::collections::HashSet<_> = live.iter().map(Arc::as_ptr).collect();
             let mut seen = std::collections::HashSet::new();
             modules
                 .iter()
-                .filter(|m| {
-                    live.iter().any(|current| Arc::ptr_eq(current, m))
-                        && seen.insert(Arc::as_ptr(m) as usize)
-                })
+                .filter(|m| live_ids.contains(&Arc::as_ptr(*m)) && seen.insert(Arc::as_ptr(*m)))
                 .cloned()
                 .collect::<Vec<_>>()
         });
@@ -125,9 +123,14 @@ impl DiscoveryService {
             // Macro/provider descriptors and runtime decorators share the app-local
             // reflector. Requiring a process-wide runtime link would hide declared
             // metadata and leak the distinction between the two native entry points.
-            return Ok(modules
-                .map_or_else(|| live.clone(), |m| m.to_vec())
+            // Metadata results are filtered by module membership. Preserve
+            // the discovery order even if the filter is reversed or repeated.
+            let allowed = modules.map(|items| {
+                items.iter().map(Arc::as_ptr).collect::<std::collections::HashSet<_>>()
+            });
+            return Ok(live
                 .iter()
+                .filter(|m| allowed.as_ref().is_none_or(|ids| ids.contains(&Arc::as_ptr(*m))))
                 .flat_map(|m| {
                     if controllers {
                         m.controllers()
