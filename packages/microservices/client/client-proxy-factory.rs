@@ -1,27 +1,16 @@
-use crate::{ClientProxy, ClientTCP, ClientTcpOptions, RpcException};
-use std::{net::SocketAddr, sync::Arc};
+use crate::{ClientProxy, ClientTCP, RpcException};
+use std::sync::Arc;
 
-pub enum ClientOptions {
-    Tcp {
-        address: SocketAddr,
-        options: ClientTcpOptions,
-    },
-    #[cfg(feature = "redis")]
-    Redis(crate::RedisOptions),
-    #[cfg(feature = "nats")]
-    Nats(crate::NatsOptions),
-    #[cfg(feature = "mqtt")]
-    Mqtt(crate::MqttOptions),
-    #[cfg(feature = "rmq")]
-    Rmq(crate::RmqOptions),
-    #[cfg(feature = "kafka")]
-    Kafka(crate::KafkaOptions),
-}
-
+pub use crate::interfaces::client_metadata::ClientOptions;
 pub struct ClientProxyFactory;
 impl ClientProxyFactory {
     pub fn create(options: ClientOptions) -> Result<Arc<dyn ClientProxy>, RpcException> {
         Ok(match options {
+            ClientOptions::TcpHost {
+                host,
+                port,
+                options,
+            } => Arc::new(ClientTCP::fromHost(host, port, options)),
             ClientOptions::Tcp { address, options } => Arc::new(ClientTCP::new(address, options)),
             #[cfg(feature = "redis")]
             ClientOptions::Redis(options) => Arc::new(crate::ClientRedis::new(options)?),

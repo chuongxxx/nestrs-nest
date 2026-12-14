@@ -41,7 +41,7 @@ impl Default for IoAdapterOptions {
             allowedOrigins: None,
             maxPayloadBytes: 1024 * 1024,
             maxBufferSize: 128,
-            maxConcurrentMessages: 1000,
+            maxConcurrentMessages: nest_websockets::internal::DEFAULT_MAX_CONCURRENT_MESSAGES,
         }
     }
 }
@@ -55,14 +55,22 @@ struct Attachment {
 
 #[derive(Clone)]
 pub struct IoAdapter {
+    listeners: std::collections::BTreeMap<u16, nest_websockets::ListenerOptions>,
+    children: Arc<Mutex<Vec<(nest_websockets::DedicatedListener, Self)>>>,
     gateways: Arc<WebSocketsController>,
     options: IoAdapterOptions,
     accepting: Arc<AtomicBool>,
     attachment: Arc<Mutex<Option<Attachment>>>,
 }
 impl IoAdapter {
+    pub fn withListener(mut self, port: u16, options: nest_websockets::ListenerOptions) -> Self {
+        self.listeners.insert(port, options);
+        self
+    }
     pub fn new(gateways: Arc<WebSocketsController>, options: IoAdapterOptions) -> Self {
         Self {
+            listeners: Default::default(),
+            children: Default::default(),
             gateways,
             options,
             accepting: Arc::new(AtomicBool::new(false)),
@@ -76,7 +84,7 @@ impl IoAdapter {
             .as_ref()
             .map(|attachment| attachment.io.clone())
     }
-    fn attach(&self, config: &Arc<ApplicationConfig>) -> Result<(), String> {
+    fn attach(&self, config: &Arc<ApplicationConfig>) -> Result<HttpService, String> {
         if self.options.maxPayloadBytes == 0
             || self.options.maxBufferSize == 0
             || self.options.maxConcurrentMessages == 0
@@ -87,7 +95,7 @@ impl IoAdapter {
         let mut attachment = self.attachment.lock().unwrap();
         if let Some(existing) = attachment.as_ref() {
             return if existing.config.ptr_eq(&Arc::downgrade(config)) {
-                Ok(())
+                Err("Concurrent Socket.IO registration".into())
             } else {
                 Err("Socket.IO adapter is attached to another application".into())
             };
@@ -164,19 +172,27 @@ impl IoAdapter {
                 }
             })
         });
-        let mount = config.mountHttpService(&self.options.path, service)?;
+        let mount = config.mountHttpService(&self.options.path, service.clone())?;
         *attachment = Some(Attachment {
             io,
             config: Arc::downgrade(config),
             shutdown,
             _mount: mount,
         });
-        Ok(())
+        Ok(service)
     }
 }
 
+impl nest_websockets::AbstractWsAdapter for IoAdapter {
+    fn controller(&self) -> &Arc<WebSocketsController> {
+        &self.gateways
+    }
+}
 impl NativeWebSocketAdapter for IoAdapter {
     fn rejectClients(&self) -> Result<(), String> {
+        for (_, child) in self.children.lock().unwrap().iter() {
+            child.rejectClients()?;
+        }
         self.accepting.store(false, Ordering::Release);
         Ok(())
     }
@@ -186,20 +202,84 @@ impl NativeWebSocketAdapter for IoAdapter {
         config: Arc<ApplicationConfig>,
         _: Arc<dyn AbstractHttpAdapter>,
     ) -> StreamFuture {
-        if let Err(err) = self.gateways.discover(&app) {
-            return Box::pin(async move { Err(err) });
+        {
+            let state = self.attachment.lock().unwrap();
+            if state.is_some() {
+                let same = state
+                    .as_ref()
+                    .is_some_and(|attached| attached.config.ptr_eq(&Arc::downgrade(&config)));
+                return Box::pin(async move {
+                    if same {
+                        Ok(())
+                    } else {
+                        Err("WebSocket adapter is attached to another application".into())
+                    }
+                });
+            }
         }
-        let result = self.attach(&config);
-        Box::pin(async move { result })
+        let adapter = self.clone();
+        Box::pin(async move {
+            let groups = adapter.gateways.discoverListeners(&app)?;
+            let mut children = Vec::new();
+            for (port, controller) in groups {
+                let mut options = adapter.listeners.get(&port).cloned().unwrap_or_default();
+                if let Some(host) = controller.listenerHost() {
+                    if !options.host.is_empty() && options.host != host {
+                        return Err(format!("Conflicting listener host on {port}"));
+                    }
+                    options.host = host.to_owned();
+                }
+                let child = Self::new(controller, adapter.options.clone());
+
+                let service = child.attach(&Arc::new(ApplicationConfig::new(None)))?;
+                let listener = nest_websockets::DedicatedListener::bindWithOptions(
+                    port,
+                    &adapter.options.path,
+                    service,
+                    adapter.options.maxBufferSize,
+                    options,
+                )
+                .await?;
+                children.push((listener, child));
+            }
+            adapter.attach(&config)?;
+            *adapter.children.lock().unwrap() = children;
+            let init = async {
+                let list: Vec<_> = adapter
+                    .children
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(_, child)| child.gateways.clone())
+                    .collect();
+                for child in list {
+                    child.afterInit().await?;
+                }
+                adapter.gateways.afterInit().await
+            }
+            .await;
+            if init.is_err() {
+                let _ = adapter.close().await;
+            }
+            init
+        })
     }
     fn acceptClients(&self) -> Result<(), String> {
+        for (_, child) in self.children.lock().unwrap().iter() {
+            child.acceptClients()?;
+        }
         self.accepting.store(true, Ordering::Release);
         Ok(())
     }
     fn close(&self) -> StreamFuture {
+        let children = std::mem::take(&mut *self.children.lock().unwrap());
         self.accepting.store(false, Ordering::Release);
         let attachment = self.attachment.lock().unwrap().take();
         Box::pin(async move {
+            for (listener, child) in children {
+                listener.close().await;
+                child.close().await?;
+            }
             if let Some(attachment) = attachment {
                 attachment.shutdown.send_replace(true);
                 attachment.io.close().await;
@@ -246,14 +326,21 @@ fn attachSocket(
         let (sender, name) = (sender.clone(), event.clone());
         socket.on(
             event,
-            move |socket: SocketRef, TryData(data): TryData<Value>, ack: AckSender| {
+            move |socket: SocketRef,
+                  binary: crate::has_repeated_binary::BinaryCheck,
+                  TryData(data): TryData<Value>,
+                  ack: AckSender| {
+                if binary.repeated {
+                    let _ = socket.disconnect();
+                    return;
+                }
                 let Ok(data) = data else {
                     let _ = socket.emit("exception", &"Invalid Socket.IO payload");
                     return;
                 };
-                if sender.try_send((name.clone(), data, ack)).is_err() {
+                crate::merge_map_bounded::enqueue(&sender, (name.clone(), data, ack), || {
                     let _ = socket.disconnect();
-                }
+                });
             },
         );
     }
@@ -263,7 +350,7 @@ fn attachSocket(
     });
     tokio::spawn(async move {
         if socket.connected() {
-            let mut jobs = tokio::task::JoinSet::new();
+            let mut jobs = nest_websockets::merge_map_bounded::MergeMapBounded::new(concurrency);
             let serve = async {
                 let exceptions = BaseWsExceptionFilter::default();
                 if let Err(error) = controller.handleConnection(client.clone()).await {
@@ -273,20 +360,20 @@ fn attachSocket(
                     return;
                 }
                 loop {
-                    while jobs.try_join_next().is_some() {}
-                    if jobs.len() >= concurrency {
-                        jobs.join_next().await;
-                        continue;
-                    }
-                    let Some((event, data, ack)) = messages.recv().await else {
+                    let Some((event, data, ack)) =
+                        crate::merge_map_bounded::next(&mut jobs, &mut messages).await
+                    else {
                         break;
                     };
                     let (socket, controller, client) =
                         (socket.clone(), controller.clone(), client.clone());
                     jobs.spawn(async move {
                         let exceptions = BaseWsExceptionFilter::default();
+                        let ack = nest_websockets::Ack::new(move |data| {
+                            ack.send(&data).map_err(|e| WsException::new(e.to_string()))
+                        });
                         match controller
-                            .handleMessage(&event, data.clone(), client.clone())
+                            .handleMessageWithAck(&event, data.clone(), client.clone(), ack.clone())
                             .await
                         {
                             Ok(GatewayReply::None | GatewayReply::Value(Value::Null)) => {}
@@ -299,7 +386,7 @@ fn attachSocket(
                                     let _ = socket
                                         .emit(name, value.get("data").unwrap_or(&Value::Null));
                                 } else {
-                                    let _ = ack.send(&value);
+                                    let _ = ack.send(value);
                                 }
                             }
                             Ok(GatewayReply::Event(event)) => {
@@ -311,9 +398,10 @@ fn attachSocket(
                                     .await;
                             }
                         }
-                    });
+                    })
+                    .await;
                 }
-                while jobs.join_next().await.is_some() {}
+                jobs.drain().await;
             };
             tokio::select! {
                 biased;

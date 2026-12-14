@@ -7,24 +7,48 @@ use serde_json::Value;
 use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
 
 type GatewayFuture = Pin<Box<dyn Future<Output = Result<GatewayReply, WsException>> + Send>>;
-type HookFuture = Pin<Box<dyn Future<Output = Result<(), WsException>> + Send>>;
+pub type HookFuture = Pin<Box<dyn Future<Output = Result<(), WsException>> + Send>>;
 pub type GatewayHandler = Arc<dyn Fn(Value, GatewayContext) -> GatewayFuture + Send + Sync>;
 pub type GatewayHook = Arc<dyn Fn(GatewayClient) -> HookFuture + Send + Sync>;
 
+#[derive(Clone)]
 pub struct Gateway {
+    pub(crate) port: u16,
+    pub(crate) host: Option<String>,
     pub(crate) namespace: String,
     pub(crate) handlers: BTreeMap<String, GatewayHandler>,
-    pub(crate) connection: Option<GatewayHook>,
-    pub(crate) disconnect: Option<GatewayHook>,
+    pub(crate) init: Option<crate::OnGatewayInit>,
+    pub(crate) connection: Option<crate::OnGatewayConnection>,
+    pub(crate) disconnect: Option<crate::OnGatewayDisconnect>,
 }
 impl Gateway {
     pub fn new(namespace: impl Into<String>) -> Self {
         Self {
+            port: 0,
+            host: None,
             namespace: namespace.into(),
             handlers: BTreeMap::new(),
+            init: None,
             connection: None,
             disconnect: None,
         }
+    }
+    pub fn withHost(mut self, host: impl Into<String>) -> Self {
+        self.host = Some(host.into());
+        self
+    }
+    pub fn fromMetadata(metadata: crate::GatewayMetadata) -> Self {
+        Self {
+            port: metadata.port,
+            ..Self::new(metadata.namespace)
+        }
+    }
+    pub fn lifecycle<T: crate::NestGateway>(self, host: Arc<T>) -> Self {
+        let init = host.clone();
+        let connection = host.clone();
+        self.afterInit(move |s| init.clone().afterInit(s))
+            .onConnection(move |c| connection.clone().handleConnection(c))
+            .onDisconnect(move |c| host.clone().handleDisconnect(c))
     }
     pub fn subscribeMessage<F, Fut>(mut self, event: impl Into<String>, handler: F) -> Self
     where
@@ -49,12 +73,14 @@ impl Gateway {
         Fut: Future<Output = Result<GatewayReply, WsException>> + Send + 'static,
     {
         let mut binding = binding;
-        if binding.metadata().parameters.is_empty() {
-            binding
-                .metadata()
-                .parameters
-                .insert(1, crate::params_factory::WsParamsFactory::payload());
-        }
+        let defaults = [(
+            crate::utils::argumentIndex(crate::WsParamtype::PAYLOAD),
+            crate::params_factory::WsParamsFactory::payload(),
+        )]
+        .into_iter()
+        .collect();
+        let parameters = &mut binding.metadata().parameters;
+        *parameters = crate::utils::getParamArgsMetadata(defaults, std::mem::take(parameters));
         let binding = Arc::new(binding);
         let handler = Arc::new(handler);
         self.subscribeMessage(event, move |data, context| {
@@ -93,6 +119,7 @@ impl Gateway {
                 let reply = callback(vec![
                     Arc::new(context.client),
                     Arc::new(data),
+                    Arc::new(context.ack),
                     Arc::new(context.event),
                 ])
                 .await
@@ -113,17 +140,30 @@ impl Gateway {
         self.subscribeMessage(event, move |data, context| {
             let callback = callback.clone();
             async move {
-                let result = callback(vec![Arc::new(context.client), Arc::new(data)])
-                    .await
-                    .map_err(|error| {
-                        error
-                            .typedCause::<WsException>()
-                            .cloned()
-                            .unwrap_or_else(WsException::internal)
-                    })?;
+                let result = callback(vec![
+                    Arc::new(context.client),
+                    Arc::new(data),
+                    Arc::new(context.ack),
+                    Arc::new(context.event),
+                ])
+                .await
+                .map_err(|error| {
+                    error
+                        .typedCause::<WsException>()
+                        .cloned()
+                        .unwrap_or_else(WsException::internal)
+                })?;
                 externalReply(result)
             }
         })
+    }
+    pub fn afterInit<F, Fut>(mut self, handler: F) -> Self
+    where
+        F: Fn(crate::WebSocketServer) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), WsException>> + Send + 'static,
+    {
+        self.init = Some(Arc::new(move |server| Box::pin(handler(server))));
+        self
     }
     pub fn onConnection<F, Fut>(mut self, hook: F) -> Self
     where

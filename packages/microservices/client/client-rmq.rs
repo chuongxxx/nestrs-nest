@@ -1,10 +1,9 @@
 use super::{ClientProxy, ResponseStream, client_proxy::ClientFuture};
 use crate::{
     PacketMetadata, ReadPacket, RmqOptions, RpcException,
-    interfaces::rmq_options::{headers, openChannel, rmqError},
+    interfaces::rmq_options::{openChannel, rmqError},
 };
 use amqprs::{
-    BasicProperties,
     channel::{
         BasicConsumeArguments, BasicPublishArguments, Channel, ConsumerMessage,
         QueueDeclareArguments,
@@ -54,6 +53,7 @@ struct Pending {
     done: bool,
 }
 pub struct ClientRMQ {
+    events: crate::events::DriverEvents,
     options: RmqOptions,
     session: Mutex<Option<Session>>,
     requests: Arc<Semaphore>,
@@ -63,6 +63,7 @@ impl ClientRMQ {
         options.validate()?;
         let requests = Arc::new(Semaphore::new(usize::from(options.prefetchCount)));
         Ok(Self {
+            events: Default::default(),
             options,
             session: Mutex::new(None),
             requests,
@@ -76,7 +77,7 @@ impl ClientRMQ {
         {
             return Ok((session.connection.clone(), session.shutdown.subscribe()));
         }
-        let connection = self.options.connect().await?;
+        let connection = self.options.connect(self.events.clone()).await?;
         let setup = RequestChannel(Some(openChannel(&connection).await?));
         self.options.declare(setup.get()).await?;
         let (shutdown, signal) = watch::channel(false);
@@ -84,10 +85,13 @@ impl ClientRMQ {
             connection: connection.clone(),
             shutdown,
         });
+        drop(session);
+        self.events.connected();
         Ok((connection, signal))
     }
     fn encode(&self, packet: ReadPacket) -> Result<Vec<u8>, RpcException> {
-        let body = serde_json::to_vec(&packet).map_err(|_| RpcException::internal())?;
+        let body =
+            crate::RmqRecordSerializer::serialize(&packet).map_err(|_| RpcException::internal())?;
         if body.len() > self.options.maxPayloadBytes {
             return Err(RpcException::new(
                 "RabbitMQ packet exceeds the configured size limit",
@@ -97,32 +101,55 @@ impl ClientRMQ {
     }
 }
 impl ClientProxy for ClientRMQ {
+    fn events(&self) -> Option<&crate::events::DriverEvents> {
+        Some(&self.events)
+    }
     fn connect(&self) -> ClientFuture<'_, ()> {
         Box::pin(async move {
-            deadline(Instant::now() + self.options.timeout, self.connection()).await?;
-            Ok(())
+            let result: Result<(), RpcException> = (Box::pin(async move {
+                deadline(Instant::now() + self.options.timeout, self.connection()).await?;
+                Ok(())
+            }))
+            .await;
+            match &result {
+                Ok(()) => {
+                    self.events.connected();
+                }
+                Err(err) => self.events.failure(err),
+            }
+            result
         })
     }
     fn close(&self) -> ClientFuture<'_, ()> {
         Box::pin(async move {
-            let mut session = self.session.lock().await;
-            if let Some(current) = session.take() {
-                current.shutdown.send_replace(true);
-                deadline(Instant::now() + self.options.timeout, async {
-                    match current.connection.close().await {
-                        Ok(()) => Ok(()),
-                        // Connection shutdown can drop the AMQP close responder itself.
-                        Err(amqprs::error::Error::InternalChannelError(reason))
-                            if reason == "channel closed" =>
-                        {
-                            Ok(())
+            let result: Result<(), RpcException> = (Box::pin(async move {
+                let mut session = self.session.lock().await;
+                if let Some(current) = session.take() {
+                    current.shutdown.send_replace(true);
+                    deadline(Instant::now() + self.options.timeout, async {
+                        match current.connection.close().await {
+                            Ok(()) => Ok(()),
+                            // Connection shutdown can drop the AMQP close responder itself.
+                            Err(amqprs::error::Error::InternalChannelError(reason))
+                                if reason == "channel closed" =>
+                            {
+                                Ok(())
+                            }
+                            Err(error) => Err(rmqError(error)),
                         }
-                        Err(error) => Err(rmqError(error)),
-                    }
-                })
-                .await?;
+                    })
+                    .await?;
+                }
+                Ok(())
+            }))
+            .await;
+            match &result {
+                Ok(()) => {
+                    self.events.disconnected();
+                }
+                Err(err) => self.events.failure(err),
             }
-            Ok(())
+            result
         })
     }
     fn request(
@@ -131,7 +158,38 @@ impl ClientProxy for ClientRMQ {
         data: Value,
         metadata: PacketMetadata,
     ) -> ClientFuture<'_, ResponseStream> {
+        self.requestRecord(
+            pattern,
+            crate::RmqRecord {
+                data,
+                options: crate::RmqRecordOptions {
+                    headers: metadata,
+                    ..Default::default()
+                },
+            },
+        )
+    }
+    fn emit(&self, pattern: Value, data: Value, metadata: PacketMetadata) -> ClientFuture<'_, ()> {
+        self.emitRecord(
+            pattern,
+            crate::RmqRecord {
+                data,
+                options: crate::RmqRecordOptions {
+                    headers: metadata,
+                    ..Default::default()
+                },
+            },
+        )
+    }
+}
+impl ClientRMQ {
+    pub fn requestRecord(
+        &self,
+        pattern: Value,
+        record: crate::RmqRecord,
+    ) -> ClientFuture<'_, ResponseStream> {
         Box::pin(async move {
+            let crate::RmqRecord { data, options } = record;
             let expiry = Instant::now() + self.options.timeout;
             let id = Uuid::new_v4().to_string();
             let payload = self.encode(ReadPacket {
@@ -140,7 +198,9 @@ impl ClientProxy for ClientRMQ {
                 id: Some(id.clone()),
                 metadata: Default::default(),
             })?;
-            let headers = headers(metadata)?;
+            let mut properties = options.properties(self.options.persistent)?;
+            let mut args = BasicPublishArguments::new("", &self.options.queue);
+            args.mandatory = options.mandatory;
             deadline(expiry, async {
                 let permit = self.requests.clone().acquire_owned().await.map_err(|_| disconnected())?;
                 let (connection, mut shutdown) = self.connection().await?;
@@ -153,10 +213,8 @@ impl ClientProxy for ClientRMQ {
                             .await.map_err(rmqError)?.ok_or_else(RpcException::internal)?;
                         let (_, messages) = channel.get().basic_consume_rx(BasicConsumeArguments::new(&reply, "").manual_ack(false).finish())
                             .await.map_err(rmqError)?;
-                        let properties = BasicProperties::default().with_content_type("application/json")
-                            .with_correlation_id(&id).with_reply_to(&reply).with_headers(headers)
-                            .with_persistence(self.options.persistent).finish();
-                        channel.get().basic_publish(properties, payload, BasicPublishArguments::new("", &self.options.queue)).await.map_err(rmqError)?;
+                        properties.with_correlation_id(&id).with_reply_to(&reply);
+                        channel.get().basic_publish(properties, payload, args).await.map_err(rmqError)?;
                         Ok::<_, RpcException>((channel, messages))
                     } => result?,
                 };
@@ -167,15 +225,18 @@ impl ClientProxy for ClientRMQ {
             }).await
         })
     }
-    fn emit(&self, pattern: Value, data: Value, metadata: PacketMetadata) -> ClientFuture<'_, ()> {
+    pub fn emitRecord(&self, pattern: Value, record: crate::RmqRecord) -> ClientFuture<'_, ()> {
         Box::pin(async move {
+            let crate::RmqRecord { data, options } = record;
             let payload = self.encode(ReadPacket {
                 pattern,
                 data,
                 id: None,
                 metadata: Default::default(),
             })?;
-            let headers = headers(metadata)?;
+            let properties = options.properties(self.options.persistent)?;
+            let mut args = BasicPublishArguments::new("", &self.options.queue);
+            args.mandatory = options.mandatory;
             deadline(Instant::now() + self.options.timeout, async {
                 let (connection, mut shutdown) = self.connection().await?;
                 tokio::select! {
@@ -183,9 +244,8 @@ impl ClientProxy for ClientRMQ {
                     _ = shutdown.changed() => Err(disconnected()),
                     result = async {
                         let channel = RequestChannel(Some(openChannel(&connection).await?));
-                        let properties = BasicProperties::default().with_content_type("application/json")
-                            .with_headers(headers).with_persistence(self.options.persistent).finish();
-                        channel.get().basic_publish(properties, payload, BasicPublishArguments::new("", &self.options.queue)).await.map_err(rmqError)
+
+                        channel.get().basic_publish(properties, payload, args).await.map_err(rmqError)
                     } => result,
                 }
             }).await

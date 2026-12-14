@@ -1,6 +1,6 @@
 use super::Server;
-use crate::{NatsOptions, ReadPacket, RpcContext, Transport, WritePacket};
-use async_nats::{Client, Message};
+use crate::nats_driver::{Client, Message};
+use crate::{NatsOptions, NatsRequestJSONDeserializer, ReadPacket, RpcContext, Transport};
 use futures_util::{StreamExt, stream::SelectAll};
 use nest_core::{NativeTransport, NestApplicationContext, adapters::StreamFuture};
 use std::sync::Arc;
@@ -17,6 +17,7 @@ struct Runtime {
 
 #[derive(Clone)]
 pub struct ServerNats {
+    pub events: crate::events::DriverEvents,
     server: Arc<Server>,
     options: NatsOptions,
     runtime: Arc<Mutex<Option<Runtime>>>,
@@ -24,12 +25,26 @@ pub struct ServerNats {
 impl ServerNats {
     pub fn new(server: Arc<Server>, options: NatsOptions) -> Self {
         Self {
+            events: Default::default(),
             server,
             options,
             runtime: Arc::default(),
         }
     }
+    pub fn on(&self, event: &str, callback: nest_common::interfaces::TransportEventCallback) {
+        self.events.on(event, callback)
+    }
     pub async fn listen(&self) -> Result<(), String> {
+        let result = self.listen_inner().await;
+        match &result {
+            Ok(_address) => {
+                self.events.connected();
+            }
+            Err(err) => self.events.failure(err),
+        }
+        result
+    }
+    async fn listen_inner(&self) -> Result<(), String> {
         self.options.validate()?;
         let mut runtime = self.runtime.lock().await;
         if runtime
@@ -39,7 +54,7 @@ impl ServerNats {
             return Ok(());
         }
         let (client, messages) = timeout(self.options.timeout, async {
-            let client = self.options.connect().await?;
+            let client = self.options.connect(self.events.clone()).await?;
             let mut messages = SelectAll::new();
             for subject in self.server.patterns() {
                 let result = match &self.options.queue {
@@ -62,6 +77,16 @@ impl ServerNats {
         Ok(())
     }
     pub async fn close(&self) -> Result<(), String> {
+        let result = self.close_inner().await;
+        if let Err(error) = &result {
+            self.events.failure(error)
+        } else if self.events.status() != Some("disconnected") {
+            self.events.disconnected();
+            self.events.emit("close", "close");
+        }
+        result
+    }
+    async fn close_inner(&self) -> Result<(), String> {
         let mut runtime = self.runtime.lock().await;
         if let Some(mut server) = runtime.take() {
             server.shutdown.send_replace(true);
@@ -77,9 +102,38 @@ impl ServerNats {
     }
 }
 impl NativeTransport for ServerNats {
-    fn start(&self, _: NestApplicationContext) -> StreamFuture {
-        let server = self.clone();
-        Box::pin(async move { server.listen().await })
+    fn onTransportPayload(
+        &self,
+        key: nest_common::interfaces::TransportEventKey,
+        callback: nest_common::interfaces::TransportPayloadCallback,
+    ) -> bool {
+        self.events.onPayload(key, callback);
+        true
+    }
+    fn onTransportEvent(
+        &self,
+        event: &str,
+        callback: nest_common::interfaces::TransportEventCallback,
+    ) -> bool {
+        if matches!(
+            event,
+            "registered" | "starting" | "running" | "stopping" | "failed"
+        ) {
+            return false;
+        }
+        self.events.on(event, callback);
+        true
+    }
+    fn start(&self, app: NestApplicationContext) -> StreamFuture {
+        let mut server = self.clone();
+        Box::pin(async move {
+            server.server = crate::MicroservicesModule::setupListeners(
+                &app,
+                &server.server,
+                crate::Transport::NATS,
+            )?;
+            server.listen().await
+        })
     }
     fn stop(&self) -> StreamFuture {
         let server = self.clone();
@@ -95,13 +149,17 @@ async fn run(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut workers = JoinSet::new();
+    let mut subscriptions_open = true;
     while !*shutdown.borrow() {
         tokio::select! {
             biased;
             _ = shutdown.changed() => break,
             _ = workers.join_next(), if !workers.is_empty() => {},
-            message = messages.next(), if workers.len() < options.maxInFlight => {
-                let Some((pattern, message)) = message else { break };
+            message = messages.next(), if subscriptions_open && workers.len() < options.maxInFlight => {
+                let Some((pattern, message)) = message else {
+                    subscriptions_open = false;
+                    continue;
+                };
                 if message.payload.len() > options.maxPayloadBytes { continue; }
                 let server = server.clone();
                 let client = client.clone();
@@ -121,7 +179,12 @@ async fn handleMessage(
 ) {
     let mut packet = match serde_json::from_slice::<ReadPacket>(&message.payload) {
         Ok(packet) => packet,
-        Err(_) if serde_json::from_slice::<WritePacket>(&message.payload).is_ok() => return,
+        Err(_)
+            if serde_json::from_slice(&message.payload)
+                .is_ok_and(|value| NatsRequestJSONDeserializer::isReply(&value)) =>
+        {
+            return;
+        }
         Err(_) => ReadPacket {
             pattern: message.subject.as_str().into(),
             data: serde_json::from_slice(&message.payload).unwrap_or_else(|_| {
@@ -136,14 +199,20 @@ async fn handleMessage(
     if packet.id.is_some() && message.reply.is_none() {
         return;
     }
-    if let Some(headers) = message.headers {
+    if let Some(headers) = &message.headers {
         for (name, values) in headers.iter() {
-            if let Some(value) = values.first() {
+            if values.len() == 1
+                && let Some(value) = values.first()
+            {
                 packet.metadata.insert(name.to_string(), value.to_string());
             }
         }
     }
     let context = RpcContext {
+        args: crate::BaseRpcContext::new(vec![
+            Arc::new(message.subject.to_string()),
+            Arc::new(message.headers.clone()),
+        ]),
         transport: Transport::NATS,
         pattern,
         metadata: packet.metadata.clone(),

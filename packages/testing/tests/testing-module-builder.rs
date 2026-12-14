@@ -118,3 +118,31 @@ async fn last_module_override_wins_and_decorator_reaches_the_container() {
     assert!(seen.load(Ordering::Relaxed));
     module.close(None).await.unwrap();
 }
+
+#[test]
+fn one_mock_per_token_under_contention_and_clear_on_replacement() {
+    let mut injector = nest_testing::TestingInjector::default();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    injector.setMocker(Arc::new(move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        Some(Arc::new(Unregistered("one")) as Instance)
+    }));
+    let token = InjectionToken::of::<Unregistered>();
+    let mut values = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..12)
+            .map(|_| scope.spawn(|| injector.mockWrapper(&token).unwrap()))
+            .collect();
+        workers
+            .into_iter()
+            .map(|w| w.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let first = values.pop().unwrap();
+    assert!(values.iter().all(|v| Arc::ptr_eq(&first, v)));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    injector.setMocker(Arc::new(
+        |_| Some(Arc::new(Unregistered("two")) as Instance),
+    ));
+    assert!(!Arc::ptr_eq(&first, &injector.mockWrapper(&token).unwrap()));
+}

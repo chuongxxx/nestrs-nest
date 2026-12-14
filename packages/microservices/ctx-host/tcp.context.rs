@@ -1,22 +1,10 @@
-use crate::{PacketMetadata, Transport};
-use std::net::SocketAddr;
-
-#[derive(Clone, Debug)]
-pub struct RpcContext {
-    pub transport: Transport,
-    pub pattern: String,
-    pub metadata: PacketMetadata,
-    pub peer: Option<SocketAddr>,
-}
-impl RpcContext {
-    pub fn getPattern(&self) -> &str {
-        &self.pattern
-    }
-    pub fn getMetadata(&self) -> &PacketMetadata {
-        &self.metadata
-    }
-    pub fn getPeer(&self) -> Option<SocketAddr> {
-        self.peer
-    }
-}
+pub use super::RpcContext;
 pub type TcpContext = RpcContext;
+impl RpcContext {
+    pub fn tcp(&self) -> Option<&TcpContext> {
+        (self.transport == crate::Transport::TCP).then_some(self)
+    }
+    pub fn getSocketRef(&self) -> Option<&std::net::SocketAddr> {
+        self.getArgByIndex(0)
+    }
+}

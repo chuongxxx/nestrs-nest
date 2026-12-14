@@ -533,18 +533,10 @@ impl INestMicroservice for NativeMicroservice {
         self.getApplicationContext().applicationConfig().setIoAdapter(Arc::new(adapter));
         self
     }
-    fn useGlobalFilters(&self, filters: Vec<nest_common::contracts::external_filter::ExternalFilterMetadata>) -> Result<&Self, String> {
-        self.getApplicationContext().applicationConfig().useGlobalFilters(shared_instances(filters)).map(|_| self).map_err(|e| e.to_string())
-    }
-    fn useGlobalGuards(&self, guards: Vec<nest_common::contracts::guard::Guard>) -> Result<&Self, String> {
-        self.getApplicationContext().applicationConfig().useGlobalGuards(shared_instances(guards)).map(|_| self).map_err(|e| e.to_string())
-    }
-    fn useGlobalPipes(&self, pipes: Vec<nest_common::contracts::pipe::PipeTransform>) -> Result<&Self, String> {
-        self.getApplicationContext().applicationConfig().useGlobalPipes(shared_instances(pipes)).map(|_| self).map_err(|e| e.to_string())
-    }
-    fn useGlobalInterceptors(&self, interceptors: Vec<nest_common::contracts::interceptor::NestInterceptor>) -> Result<&Self, String> {
-        self.getApplicationContext().applicationConfig().useGlobalInterceptors(shared_instances(interceptors)).map(|_| self).map_err(|e| e.to_string())
-    }
+    fn useGlobalFilters(&self, filters: Vec<nest_common::contracts::external_filter::ExternalFilterMetadata>) -> Result<&Self, String> {self.useGlobalFilters(filters)}
+    fn useGlobalGuards(&self, guards: Vec<nest_common::contracts::guard::Guard>) -> Result<&Self, String> {self.useGlobalGuards(guards)}
+    fn useGlobalPipes(&self, pipes: Vec<nest_common::contracts::pipe::PipeTransform>) -> Result<&Self, String> {self.useGlobalPipes(pipes)}
+    fn useGlobalInterceptors(&self, interceptors: Vec<nest_common::contracts::interceptor::NestInterceptor>) -> Result<&Self, String> {self.useGlobalInterceptors(interceptors)}
     fn registerPreRequestHook(&self, hooks: Vec<nest_common::PreRequestHook>) -> &Self {
         self.getApplicationContext().applicationConfig().registerPreRequestHook(shared_instances(hooks));
         self

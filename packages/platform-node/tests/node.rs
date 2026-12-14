@@ -575,3 +575,72 @@ async fn only_pipe_rejected_uploads_invoke_storage_removal_on_close() {
     assert_eq!(REMOVED.load(std::sync::atomic::Ordering::SeqCst), 1);
     app.close().await.unwrap();
 }
+
+#[derive(Default)]
+struct OtherUploads;
+#[Controller("other")]
+impl OtherUploads {
+    #[Post("small")]
+    #[UseInterceptors(AnyFilesInterceptor())]
+    fn small(&self) -> String {
+        "second".into()
+    }
+}
+fn larger_limit() -> MulterModuleOptions {
+    let mut options = limits();
+    options.limits.fileSize = Some(10);
+    options
+}
+#[derive(Default)]
+#[Module(imports=[MulterModule::register(larger_limit())],controllers=[OtherUploads])]
+struct OtherUploadModule;
+#[derive(Default)]
+#[Module(imports=[SyncUpload,OtherUploadModule])]
+struct TwoUploads;
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_options_follow_the_declaring_controller_module() {
+    let app = create(TwoUploads, NestFactoryOptions::embedded())
+        .await
+        .unwrap();
+    let content = "multipart/form-data; boundary=local";
+    let body = "--local\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--local--\r\n";
+    let (a, b) = tokio::join!(
+        send(&app, "/upload/small", content, body),
+        send(&app, "/other/small", content, body)
+    );
+    assert_eq!(a.0, 413);
+    assert_eq!(b, (201, "second".into()));
+    app.close().await.unwrap();
+}
+
+
+#[tokio::test]
+async fn custom_media_parser_and_transport_multipart_storage_run_before_routes() {
+    let app = create(Root, NestFactoryOptions::embedded()).await.unwrap();
+    app.registerBodyDecoder(
+        "application/x-probe",
+        Arc::new(|_, bytes| Ok(HttpValue::String(format!("probe-{}", bytes.len())))),
+    )
+    .unwrap();
+    app.enableMultipart(Some(Default::default())).unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = calls.clone();
+    app.setUploadStorage(Some(Arc::new(move |_, _| {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(None)
+    })))
+    .unwrap();
+    assert_eq!(
+        send(&app, "/echo", "application/x-probe; charset=utf-8", "abc").await,
+        (201, "probe-3".into())
+    );
+    let form = "--x\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\ntext\r\n--x--\r\n";
+    assert_eq!(
+        send(&app, "/any", "multipart/form-data; boundary=x", form)
+            .await
+            .0,
+        201
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    app.close().await.unwrap();
+}

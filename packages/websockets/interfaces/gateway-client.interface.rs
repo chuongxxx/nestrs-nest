@@ -55,6 +55,9 @@ impl GatewayClient {
         let retired = self.scope.lock().unwrap().take();
         drop(retired);
     }
+    pub(crate) fn connectionKey(&self) -> usize {
+        Arc::as_ptr(&self.scope) as usize
+    }
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -73,4 +76,5 @@ impl GatewayClient {
 pub struct GatewayContext {
     pub client: GatewayClient,
     pub event: String,
+    pub ack: crate::Ack,
 }

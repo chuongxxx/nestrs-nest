@@ -22,6 +22,7 @@ async fn rabbitmq_correlates_replies_and_dispatches_events() {
     let server = Arc::new(Server::default());
     server.addHandler("sum", false, |value, context| async move {
         assert_eq!(context.transport, Transport::RMQ);
+        assert!(context.rmq().unwrap().getMessage().content.is_some());
         Ok(RpcResult::Value(value))
     });
     let (events, mut received) = mpsc::channel(1);
@@ -42,10 +43,15 @@ async fn rabbitmq_correlates_replies_and_dispatches_events() {
     assert_eq!(first.unwrap(), json!("chào"));
     assert_eq!(second.unwrap(), json!(null));
     client
-        .emit(
+        .emitRecord(
             json!("updated"),
-            json!(17),
-            [("trace".into(), "abc".into())].into(),
+            nest_microservices::RmqRecordBuilder::new(json!(17))
+                .setOptions(nest_microservices::RmqRecordOptions {
+                    headers: [("trace".into(), "abc".into())].into(),
+                    priority: Some(1),
+                    ..Default::default()
+                })
+                .build(),
         )
         .await
         .unwrap();

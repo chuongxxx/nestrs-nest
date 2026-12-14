@@ -32,6 +32,21 @@ async fn concurrent_messages_share_only_their_own_connection() {
             .await
             .unwrap();
     let mut binding = WsContextCreator::<Host>::new(&app, "echo").unwrap();
+    let intercepted = Arc::new(AtomicUsize::new(0));
+    let hits = intercepted.clone();
+    binding
+        .metadata()
+        .enhancers
+        .interceptors
+        .push(Arc::new(move |ctx, next| {
+            let hits = hits.clone();
+            Box::pin(async move {
+                assert_eq!(ctx.getType(), "ws");
+                let output = next().await;
+                hits.fetch_add(1, Ordering::SeqCst);
+                output
+            })
+        }));
     let guards = Arc::new(AtomicUsize::new(0));
     let count = guards.clone();
     binding
@@ -88,6 +103,7 @@ async fn concurrent_messages_share_only_their_own_connection() {
         .await
         .unwrap_err();
     assert_eq!(error.getError(), &json!("invalid"));
+    assert_eq!(intercepted.load(Ordering::SeqCst), 4);
     assert_eq!(guards.load(Ordering::SeqCst), 4);
     controller.handleDisconnect(first.clone()).await;
     assert_eq!(DROPS.load(Ordering::SeqCst), 1);
@@ -147,4 +163,48 @@ async fn retries_only_generated_causes_and_respects_redaction() {
             json!({"status":"error","message":"bad"})
         ]
     );
+}
+
+#[tokio::test]
+async fn waits_for_first_matching_filter_and_does_not_emit_twice() {
+    let ctrl = WebSocketsController::default();
+    ctrl.registerGateway(
+        Gateway::new("/")
+            .subscribeMessage("bad", |_, _| async { Err(WsException::new("invalid")) }),
+    )
+    .unwrap();
+    let handled = Arc::new(AtomicUsize::new(0));
+    let sink = handled.clone();
+    ctrl.setCustomFilters(vec![
+        WsFilter::new(
+            |e| e.initMessage() == "invalid",
+            move |_, ctx| {
+                let sink = sink.clone();
+                async move {
+                    tokio::task::yield_now().await;
+                    assert_eq!(ctx.event, "bad");
+                    sink.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+        ),
+        WsFilter::new(|_| true, |_, _| async { panic!("second filter") }),
+    ]);
+    let client = GatewayClient::new("x".into(), "/".into(), |_| async { Ok(()) });
+    assert!(matches!(
+        ctrl.handleMessage("bad", json!(null), client).await,
+        Ok(GatewayReply::None)
+    ));
+    assert_eq!(handled.load(Ordering::SeqCst), 1);
+}
+#[test]
+fn gateway_metadata_and_payload_keys() {
+    assert!(createGateway::<Host>("/", 65536).is_err());
+    let g = createGateway::<Host>("/rooms", 0)
+        .unwrap()
+        .subscribeMessage("hello", |_, _| async { Ok(GatewayReply::None) });
+    assert_eq!(g.entrypoints()[0].message, "hello");
+    assert_eq!(MessageBody(&json!([7, 9]), "1"), 9);
+    assert_eq!(MessageBody(&json!("😀"), "length"), 2);
+    assert!(MessageBody(&json!([1]), "01").is_null());
 }

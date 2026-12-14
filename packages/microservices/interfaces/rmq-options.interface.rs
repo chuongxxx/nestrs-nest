@@ -1,7 +1,7 @@
 use crate::{PacketMetadata, RpcException};
 use amqprs::{
     BasicProperties, FieldTable, FieldValue,
-    callbacks::{DefaultChannelCallback, DefaultConnectionCallback},
+    callbacks::{ConnectionCallback, DefaultChannelCallback},
     channel::{Channel, QueueDeclareArguments},
     connection::{Connection, OpenConnectionArguments},
 };
@@ -50,7 +50,10 @@ impl RmqOptions {
         }
         Ok(())
     }
-    pub(crate) async fn connect(&self) -> Result<Connection, RpcException> {
+    pub(crate) async fn connect(
+        &self,
+        events: crate::events::DriverEvents,
+    ) -> Result<Connection, RpcException> {
         let args = OpenConnectionArguments::new(
             &self.host,
             self.port,
@@ -61,7 +64,7 @@ impl RmqOptions {
         .finish();
         let connection = Connection::open(&args).await.map_err(rmqError)?;
         connection
-            .register_callback(DefaultConnectionCallback)
+            .register_callback(BrokerEvents(events))
             .await
             .map_err(rmqError)?;
         Ok(connection)
@@ -111,4 +114,31 @@ pub(crate) fn metadata(properties: &BasicProperties) -> PacketMetadata {
             _ => None,
         })
         .collect()
+}
+
+struct BrokerEvents(crate::events::DriverEvents);
+#[async_trait::async_trait]
+impl ConnectionCallback for BrokerEvents {
+    async fn close(
+        &mut self,
+        _: &Connection,
+        reason: amqprs::Close,
+    ) -> Result<(), amqprs::error::Error> {
+        self.0.failure(reason);
+        Ok(())
+    }
+    async fn blocked(&mut self, _: &Connection, reason: String) {
+        self.0.transition("blocked", "");
+        self.0.emitPayload(
+            "blocked",
+            crate::events::RmqBlockedEvent {
+                reason: reason.clone(),
+            },
+        );
+        self.0.emitText("blocked", &reason);
+    }
+    async fn unblocked(&mut self, _: &Connection) {
+        self.0.transition("unblocked", "unblocked");
+    }
+    async fn secret_updated(&mut self, _: &Connection) {}
 }

@@ -38,7 +38,7 @@ impl<T: Send + Sync + 'static> WsContextCreator<T> {
             controller: TypeId::of::<T>(),
             methodName: method.into(),
             contextType: "ws".into(),
-            metadataKey: "ws:args".into(),
+            metadataKey: crate::constants::PARAM_ARGS_METADATA.into(),
             parameters: Default::default(),
             paramsFactory: None,
             enhancers: Default::default(),
@@ -79,6 +79,13 @@ impl<T: Send + Sync + 'static> WsContextCreator<T> {
             self.module.registerRequestByContextId(value, &id)?;
             Ok(id)
         })
+    }
+    pub fn singleton(&self) -> Result<Arc<T>, String> {
+        self.module
+            .get(&self.token, Default::default())?
+            .one()?
+            .downcast::<T>()
+            .map_err(|_| "Invalid static gateway".into())
     }
     pub async fn resolve(&self, id: &ContextId) -> Result<Arc<T>, String> {
         let host = self

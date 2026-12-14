@@ -1,0 +1,8 @@
+syntax = "proto3";
+package nested.runtime;
+message Input { string service = 1; }
+message Output { int32 status = 1; }
+service Probe {
+  rpc Inspect (Input) returns (Output);
+  rpc Duplex (stream Input) returns (stream Output);
+}

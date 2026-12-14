@@ -67,7 +67,9 @@ impl KafkaRequestSerializer {
                     };
                     count = count.saturating_add(values.len());
                     if count > 10000 {
-                        return Err(RpcException::new("Too many Kafka header values"));
+                        return Err(
+                            crate::MaxKafkaHeadersExceededException::new(count, 10000).into()
+                        );
                     }
                     if [
                         CORRELATION_ID,
@@ -75,6 +77,7 @@ impl KafkaRequestSerializer {
                         REPLY_PARTITION,
                         NEST_ERR,
                         NEST_IS_DISPOSED,
+                        crate::enums::kafka_headers::NEST_NO_RESPONSE,
                     ]
                     .contains(&name.as_str())
                     {
@@ -94,7 +97,7 @@ impl KafkaRequestSerializer {
             data = map.remove("value").unwrap_or(Value::Null);
         }
         if count > 10000 {
-            return Err(RpcException::new("Too many Kafka header values"));
+            return Err(crate::MaxKafkaHeadersExceededException::new(count, 10000).into());
         }
         let value = Self::encode(data);
         if size

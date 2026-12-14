@@ -192,3 +192,41 @@ async fn slow_consumer_resumes_without_losing_tcp_stream_packets() {
     client.close().await.unwrap();
     server.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn dns_lookup_includes_host_address_and_family_before_connect() {
+    let server = ServerTCP::new(TcpOptions {
+        address: ([127, 0, 0, 1], 0).into(),
+        ..Default::default()
+    });
+    let addr = server.listen().await.unwrap();
+    let client = ClientTCP::fromHost("localhost", addr.port(), Default::default());
+    let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let entries = observed.clone();
+    client
+        .onPayload(
+            "lookup".into(),
+            Arc::new(move |payload| {
+                entries.lock().unwrap().push(
+                    payload
+                        .downcast_ref::<nest_microservices::events::TcpLookup>()
+                        .unwrap()
+                        .clone(),
+                );
+            }),
+        )
+        .unwrap();
+    client.connect().await.unwrap();
+    assert!(
+        observed
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|item| item.host == "localhost"
+                && item.address == Some(addr.ip())
+                && item.family == Some(4)
+                && item.error.is_none())
+    );
+    client.close().await.unwrap();
+    server.close().await.unwrap();
+}

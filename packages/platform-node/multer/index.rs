@@ -79,10 +79,24 @@ async fn runMulter(
             constants::busboyExceptions::UNSUPPORTED_CONTENT_TYPE,
         ));
     }
-    let global = req
-        .extensions
-        .get::<MulterModuleOptions>()
-        .unwrap_or_default();
+    let global = if let Some(module) = req.extensions.get::<nest_core::ModuleRef>() {
+        let token =
+            nest_core::injector::instance_wrapper::InjectionToken::named(MULTER_MODULE_OPTIONS);
+        module
+            .getVisibleProvider(&token)
+            .map_err(HttpError::Unknown)?
+            .map(|value| {
+                value
+                    .downcast::<MulterModuleOptions>()
+                    .map_err(|_| HttpError::Unknown("Invalid multer module options".into()))
+            })
+            .transpose()?
+            .unwrap_or_default()
+    } else {
+        req.extensions
+            .get::<MulterModuleOptions>()
+            .unwrap_or_default()
+    };
     let options = mergeMulterOptions(&global, local);
     let limits = applyDefaultLimits(&options.limits);
     let mut parsed = req.clone();

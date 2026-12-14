@@ -1,9 +1,9 @@
 use super::{ClientProxy, ResponseStream, client_proxy::ClientFuture};
+use crate::nats_driver::{Client, StatusCode, Subscriber};
 use crate::{
     NatsOptions, PacketMetadata, ReadPacket, RpcException, interfaces::nats_options::headers,
     transformPatternToRoute,
 };
-use async_nats::{Client, StatusCode, Subscriber};
 use futures_util::{StreamExt, stream};
 use serde_json::Value;
 use std::sync::Arc;
@@ -28,6 +28,7 @@ struct Pending {
 }
 
 pub struct ClientNats {
+    events: crate::events::DriverEvents,
     options: NatsOptions,
     connection: Mutex<Option<Connection>>,
     requests: Arc<Semaphore>,
@@ -37,6 +38,7 @@ impl ClientNats {
         options.validate().map_err(RpcException::new)?;
         let requests = Arc::new(Semaphore::new(options.maxInFlight));
         Ok(Self {
+            events: Default::default(),
             options,
             connection: Mutex::new(None),
             requests,
@@ -47,7 +49,11 @@ impl ClientNats {
         if let Some(connection) = current.as_ref() {
             return Ok((connection.client.clone(), connection.shutdown.subscribe()));
         }
-        let client = self.options.connect().await.map_err(RpcException::new)?;
+        let client = self
+            .options
+            .connect(self.events.clone())
+            .await
+            .map_err(RpcException::new)?;
         let (shutdown, signal) = watch::channel(false);
         *current = Some(Connection {
             client: client.clone(),
@@ -56,7 +62,8 @@ impl ClientNats {
         Ok((client, signal))
     }
     fn encode(&self, packet: ReadPacket) -> Result<Vec<u8>, RpcException> {
-        let payload = serde_json::to_vec(&packet).map_err(|_| RpcException::internal())?;
+        let payload = crate::NatsRecordSerializer::serialize(&packet)
+            .map_err(|_| RpcException::internal())?;
         if payload.len() > self.options.maxPayloadBytes {
             return Err(RpcException::new(
                 "NATS packet exceeds the configured size limit",
@@ -66,18 +73,41 @@ impl ClientNats {
     }
 }
 impl ClientProxy for ClientNats {
+    fn events(&self) -> Option<&crate::events::DriverEvents> {
+        Some(&self.events)
+    }
     fn connect(&self) -> ClientFuture<'_, ()> {
         Box::pin(async move {
-            deadline(Instant::now() + self.options.timeout, self.client()).await?;
-            Ok(())
+            let result: Result<(), RpcException> = (Box::pin(async move {
+                deadline(Instant::now() + self.options.timeout, self.client()).await?;
+                Ok(())
+            }))
+            .await;
+            match &result {
+                Ok(()) => {
+                    self.events.connected();
+                }
+                Err(err) => self.events.failure(err),
+            }
+            result
         })
     }
     fn close(&self) -> ClientFuture<'_, ()> {
         Box::pin(async move {
-            if let Some(connection) = self.connection.lock().await.take() {
-                connection.shutdown.send_replace(true);
+            let result: Result<(), RpcException> = (Box::pin(async move {
+                if let Some(connection) = self.connection.lock().await.take() {
+                    connection.shutdown.send_replace(true);
+                }
+                Ok(())
+            }))
+            .await;
+            match &result {
+                Ok(()) => {
+                    self.events.disconnected();
+                }
+                Err(err) => self.events.failure(err),
             }
-            Ok(())
+            result
         })
     }
     fn request(
@@ -169,7 +199,7 @@ async fn nextResponse(mut pending: Pending) -> Option<(Result<Value, RpcExceptio
         if message.payload.len() > pending.limit {
             continue;
         }
-        let packet = match crate::IncomingResponseDeserializer::fromBytes(&message.payload) {
+        let packet = match crate::NatsResponseJSONDeserializer::deserialize(&message.payload) {
             Ok(packet) if packet.id != pending.id => continue,
             Ok(packet) => packet,
             Err(_) => {
@@ -206,4 +236,17 @@ fn disconnected() -> RpcException {
 }
 fn natsError(error: impl std::fmt::Display) -> RpcException {
     RpcException::new(error.to_string())
+}
+
+impl ClientNats {
+    pub fn requestRecord(
+        &self,
+        pattern: Value,
+        record: crate::NatsRecord,
+    ) -> ClientFuture<'_, ResponseStream> {
+        self.request(pattern, record.data, record.headers)
+    }
+    pub fn emitRecord(&self, pattern: Value, record: crate::NatsRecord) -> ClientFuture<'_, ()> {
+        self.emit(pattern, record.data, record.headers)
+    }
 }

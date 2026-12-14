@@ -100,6 +100,14 @@ impl ModuleRef {
             options.each,
         )
     }
+    /// Resolve an optional singleton using constructor injection visibility (including re-exports).
+    pub fn getVisibleProvider(&self, token: &InjectionToken) -> Result<Option<Instance>, String> {
+        let (container, module, _graph) = self.upgrade()?;
+        let Some((owner, _)) = Injector::new(container.clone()).tryLookupComponent(&module, token)? else {
+            return Ok(None);
+        };
+        AbstractInstanceResolver::new(container).get(token, Some(owner.id()), false)?.one().map(Some)
+    }
     pub async fn resolve(
         &self,
         token: &InjectionToken,

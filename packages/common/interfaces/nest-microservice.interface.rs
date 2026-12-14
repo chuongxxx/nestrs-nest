@@ -1,5 +1,29 @@
 use super::{ApplicationFuture, INestApplicationContext};
 pub type TransportEventCallback = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub enum TransportEventKey {
+    Name(String),
+    Number(i64),
+    Symbol(std::any::TypeId),
+}
+impl From<&str> for TransportEventKey {
+    fn from(name: &str) -> Self {
+        Self::Name(name.into())
+    }
+}
+impl From<i64> for TransportEventKey {
+    fn from(id: i64) -> Self {
+        Self::Number(id)
+    }
+}
+impl TransportEventKey {
+    pub fn symbol<T: 'static>() -> Self {
+        Self::Symbol(std::any::TypeId::of::<T>())
+    }
+}
+pub type TransportPayloadCallback = std::sync::Arc<dyn Fn(crate::Instance) + Send + Sync>;
+
 pub trait INestMicroservice: Send + Sync {
     type Context: INestApplicationContext;
     type Transport: ?Sized + Send + Sync;

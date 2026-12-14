@@ -25,6 +25,7 @@ struct Runtime {
 }
 #[derive(Clone)]
 pub struct ServerRMQ {
+    pub events: crate::events::DriverEvents,
     server: Arc<Server>,
     options: RmqOptions,
     runtime: Arc<Mutex<Option<Runtime>>>,
@@ -32,12 +33,26 @@ pub struct ServerRMQ {
 impl ServerRMQ {
     pub fn new(server: Arc<Server>, options: RmqOptions) -> Self {
         Self {
+            events: Default::default(),
             server,
             options,
             runtime: Arc::default(),
         }
     }
+    pub fn on(&self, event: &str, callback: nest_common::interfaces::TransportEventCallback) {
+        self.events.on(event, callback)
+    }
     pub async fn listen(&self) -> Result<(), String> {
+        let result = self.listen_inner().await;
+        match &result {
+            Ok(_address) => {
+                self.events.connected();
+            }
+            Err(err) => self.events.failure(err),
+        }
+        result
+    }
+    async fn listen_inner(&self) -> Result<(), String> {
         self.options.validate().map_err(|error| error.to_string())?;
         let mut runtime = self.runtime.lock().await;
         if runtime
@@ -47,7 +62,7 @@ impl ServerRMQ {
             return Ok(());
         }
         let (connection, consumer, publisher, messages) = timeout(self.options.timeout, async {
-            let connection = self.options.connect().await?;
+            let connection = self.options.connect(self.events.clone()).await?;
             let consumer = openChannel(&connection).await?;
             self.options.declare(&consumer).await?;
             consumer
@@ -79,6 +94,16 @@ impl ServerRMQ {
         Ok(())
     }
     pub async fn close(&self) -> Result<(), String> {
+        let result = self.close_inner().await;
+        if let Err(error) = &result {
+            self.events.failure(error)
+        } else if self.events.status() != Some("disconnected") {
+            self.events.disconnected();
+            self.events.emit("close", "close");
+        }
+        result
+    }
+    async fn close_inner(&self) -> Result<(), String> {
         let mut runtime = self.runtime.lock().await;
         let Some(active) = runtime.as_mut() else {
             return Ok(());
@@ -96,9 +121,38 @@ impl ServerRMQ {
     }
 }
 impl NativeTransport for ServerRMQ {
-    fn start(&self, _: NestApplicationContext) -> StreamFuture {
-        let server = self.clone();
-        Box::pin(async move { server.listen().await })
+    fn onTransportPayload(
+        &self,
+        key: nest_common::interfaces::TransportEventKey,
+        callback: nest_common::interfaces::TransportPayloadCallback,
+    ) -> bool {
+        self.events.onPayload(key, callback);
+        true
+    }
+    fn onTransportEvent(
+        &self,
+        event: &str,
+        callback: nest_common::interfaces::TransportEventCallback,
+    ) -> bool {
+        if matches!(
+            event,
+            "registered" | "starting" | "running" | "stopping" | "failed"
+        ) {
+            return false;
+        }
+        self.events.on(event, callback);
+        true
+    }
+    fn start(&self, app: NestApplicationContext) -> StreamFuture {
+        let mut server = self.clone();
+        Box::pin(async move {
+            server.server = crate::MicroservicesModule::setupListeners(
+                &app,
+                &server.server,
+                crate::Transport::RMQ,
+            )?;
+            server.listen().await
+        })
     }
     fn stop(&self) -> StreamFuture {
         let server = self.clone();
@@ -139,14 +193,17 @@ async fn handleMessage(
     message: ConsumerMessage,
     maxPayloadBytes: usize,
 ) {
-    let (Some(delivery), Some(properties), Some(body)) =
-        (message.deliver, message.basic_properties, message.content)
-    else {
+    let (Some(delivery), Some(properties), Some(body)) = (
+        message.deliver.as_ref(),
+        message.basic_properties.as_ref(),
+        message.content.as_ref(),
+    ) else {
         return;
     };
     let tag = delivery.delivery_tag();
+    let redelivered = delivery.redelivered();
     let packet = (body.len() <= maxPayloadBytes)
-        .then(|| serde_json::from_slice::<ReadPacket>(&body).ok())
+        .then(|| serde_json::from_slice::<ReadPacket>(body).ok())
         .flatten();
     let Some(mut packet) = packet else {
         let _ = consumer
@@ -154,13 +211,18 @@ async fn handleMessage(
             .await;
         return;
     };
-    packet.metadata.extend(metadata(&properties));
+    packet.metadata.extend(metadata(properties));
     let replyTo = properties.reply_to().cloned();
     let correlation = properties
         .correlation_id()
         .cloned()
         .or_else(|| packet.id.clone());
     let context = RpcContext {
+        args: crate::BaseRpcContext::new(vec![
+            Arc::new(message),
+            Arc::new(consumer.clone()),
+            Arc::new(transformPatternToRoute(&packet.pattern)),
+        ]),
         transport: Transport::RMQ,
         pattern: transformPatternToRoute(&packet.pattern),
         metadata: packet.metadata.clone(),
@@ -198,7 +260,7 @@ async fn handleMessage(
     } else {
         // Preserve a first transient failure while preventing endlessly retried poison deliveries.
         let _ = consumer
-            .basic_reject(BasicRejectArguments::new(tag, !delivery.redelivered()))
+            .basic_reject(BasicRejectArguments::new(tag, !redelivered))
             .await;
     }
 }

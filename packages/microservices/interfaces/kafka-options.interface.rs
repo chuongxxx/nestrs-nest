@@ -6,13 +6,22 @@ use rdkafka::{
 use serde_json::Value;
 use std::{collections::BTreeMap, time::Duration};
 
-pub(crate) const CORRELATION_ID: &str = "kafka_correlationId";
-pub(crate) const REPLY_TOPIC: &str = "kafka_replyTopic";
-pub(crate) const REPLY_PARTITION: &str = "kafka_replyPartition";
-pub(crate) const NEST_ERR: &str = "kafka_nest-err";
-pub(crate) const NEST_IS_DISPOSED: &str = "kafka_nest-is-disposed";
+pub use crate::enums::kafka_headers::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
+pub struct KafkaOAuthToken {
+    pub value: String,
+    pub principalName: String,
+    pub expiresAtMs: i64,
+}
+
+pub type KafkaOAuthProvider = std::sync::Arc<
+    dyn Fn() -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<KafkaOAuthToken, RpcException>> + Send>,
+        > + Send
+        + Sync,
+>;
+#[derive(Clone)]
 pub struct KafkaOptions {
     pub brokers: String,
     pub groupId: String,
@@ -21,6 +30,7 @@ pub struct KafkaOptions {
     pub maxPayloadBytes: usize,
     pub maxBatchSize: usize,
     pub replyPartition: i32,
+    pub oauthBearerProvider: Option<KafkaOAuthProvider>,
     pub properties: BTreeMap<String, String>,
 }
 impl Default for KafkaOptions {
@@ -33,12 +43,33 @@ impl Default for KafkaOptions {
             maxPayloadBytes: 1024 * 1024,
             maxBatchSize: 64,
             replyPartition: 0,
+            oauthBearerProvider: None,
             properties: BTreeMap::new(),
         }
     }
 }
 impl KafkaOptions {
     pub(crate) fn validate(&self) -> Result<(), RpcException> {
+        if self.oauthBearerProvider.is_some() {
+            if !cfg!(feature = "kafka-tls") {
+                return Err(RpcException::new(
+                    "Kafka OAuthBearer requires the kafka-tls feature",
+                ));
+            }
+            let protocol = self.properties.get("security.protocol");
+            let mechanism = self
+                .properties
+                .get("sasl.mechanism")
+                .or_else(|| self.properties.get("sasl.mechanisms"));
+            if protocol.is_some_and(|s| {
+                !s.eq_ignore_ascii_case("SASL_SSL") && !s.eq_ignore_ascii_case("SASL_PLAINTEXT")
+            }) || mechanism.is_some_and(|s| !s.eq_ignore_ascii_case("OAUTHBEARER"))
+            {
+                return Err(RpcException::new(
+                    "OAuth provider requires OAUTHBEARER over a SASL connection",
+                ));
+            }
+        }
         if self.brokers.is_empty()
             || self.groupId.is_empty()
             || self.timeout.is_zero()
@@ -52,13 +83,23 @@ impl KafkaOptions {
         }
         Ok(())
     }
+    pub(crate) fn security_properties(&self) -> BTreeMap<String, String> {
+        let mut properties = self.properties.clone();
+        if self.oauthBearerProvider.is_some() {
+            properties
+                .entry("security.protocol".into())
+                .or_insert_with(|| "SASL_SSL".into());
+            properties.insert("sasl.mechanism".into(), "OAUTHBEARER".into());
+        }
+        properties
+    }
     pub(crate) fn config(&self, group: &str) -> ClientConfig {
         let mut config = ClientConfig::new();
         config
             .set("bootstrap.servers", &self.brokers)
             .set("auto.offset.reset", "earliest")
             .set("allow.auto.create.topics", "true");
-        for (key, value) in &self.properties {
+        for (key, value) in self.security_properties() {
             config.set(key, value);
         }
         config
@@ -88,6 +129,7 @@ pub(crate) fn userHeaders(metadata: PacketMetadata) -> OwnedHeaders {
                 REPLY_PARTITION,
                 NEST_ERR,
                 NEST_IS_DISPOSED,
+                crate::enums::kafka_headers::NEST_NO_RESPONSE,
             ]
             .contains(&key.as_str())
             {
@@ -108,20 +150,13 @@ pub(crate) fn headerValue<'a>(message: &'a impl Message, key: &str) -> Option<&'
         .and_then(|header| std::str::from_utf8(header.value?).ok())
 }
 pub(crate) fn messageMetadata(message: &impl Message) -> PacketMetadata {
-    message
-        .headers()
-        .map(|headers| {
-            headers
-                .iter()
-                .filter_map(|header| {
-                    Some((
-                        header.key.to_owned(),
-                        std::str::from_utf8(header.value?).ok()?.to_owned(),
-                    ))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    crate::toPacketMetadata(
+        message
+            .headers()
+            .into_iter()
+            .flat_map(|h| h.iter())
+            .map(|h| (h.key, h.value.and_then(|v| std::str::from_utf8(v).ok()))),
+    )
 }
 pub(crate) fn kafkaError(error: impl std::fmt::Display) -> RpcException {
     RpcException::new(error.to_string())
@@ -137,4 +172,17 @@ pub(crate) fn validateTopic(topic: &str) -> Result<(), RpcException> {
         return Err(RpcException::new("invalid Kafka topic"));
     }
     Ok(())
+}
+
+impl std::fmt::Debug for KafkaOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KafkaOptions")
+            .field("groupId", &self.groupId)
+            .field("timeout", &self.timeout)
+            .field(
+                "property_names",
+                &self.properties.keys().collect::<Vec<_>>(),
+            )
+            .finish_non_exhaustive()
+    }
 }

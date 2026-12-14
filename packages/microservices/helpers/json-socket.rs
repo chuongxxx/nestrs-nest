@@ -158,18 +158,38 @@ pub async fn writePacket<W: AsyncWrite + Unpin, T: Serialize>(
     packet: &T,
     options: &JsonSocketOptions,
 ) -> io::Result<()> {
+    let frame = encodePacket(packet, options)?;
+    writeFrame(writer, &frame, options).await
+}
+pub(crate) fn encodePacket<T: Serialize>(
+    packet: &T,
+    options: &JsonSocketOptions,
+) -> io::Result<Vec<u8>> {
     let body = serde_json::to_string(packet).map_err(io::Error::other)?;
     let units = body.encode_utf16().count();
     let prefix = format!("{units}#");
     if options.maxSendBufferSize != 0
         && prefix.len().saturating_add(body.len()) > options.maxSendBufferSize
     {
-        return Err(invalid("RPC send buffer exceeds maximum length"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            crate::MaxSendBufferSizeExceededException::new(
+                prefix.len() + body.len(),
+                options.maxSendBufferSize,
+            ),
+        ));
     }
     let mut frame = prefix.into_bytes();
     frame.extend_from_slice(body.as_bytes());
     drop(body);
-    let mut pending = frame.as_slice();
+    Ok(frame)
+}
+pub(crate) async fn writeFrame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &[u8],
+    options: &JsonSocketOptions,
+) -> io::Result<()> {
+    let mut pending = frame;
     {
         while !pending.is_empty() {
             let written = timed(

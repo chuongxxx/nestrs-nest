@@ -52,7 +52,7 @@ impl Default for WsAdapterOptions {
             path: "/ws".into(),
             allowedOrigins: None,
             maxConnections: 1024,
-            maxConcurrentMessages: 1000,
+            maxConcurrentMessages: nest_websockets::internal::DEFAULT_MAX_CONCURRENT_MESSAGES,
             maxMessageBytes: 1024 * 1024,
             outboundQueue: 32,
             shutdownTimeout: Duration::from_secs(5),
@@ -98,42 +98,17 @@ impl Default for State {
 }
 #[derive(Clone)]
 pub struct WsAdapter {
+    listeners: std::collections::BTreeMap<u16, nest_websockets::ListenerOptions>,
+    children: Arc<Mutex<Vec<(nest_websockets::DedicatedListener, Self)>>>,
     gateway: Arc<WebSocketsController>,
     options: WsAdapterOptions,
     state: Arc<Mutex<State>>,
     ids: Arc<AtomicU64>,
 }
 impl WsAdapter {
-    pub fn setMessageParser(&self, parser: Option<WsMessageParser>) {
-        let current = self.state.lock().unwrap().parser.clone();
-        let previous = std::mem::replace(&mut *current.write().unwrap(), parser);
-        drop(previous);
-    }
-    pub fn new(gateway: Arc<WebSocketsController>, options: WsAdapterOptions) -> Self {
-        Self {
-            gateway,
-            options,
-            state: Arc::new(Mutex::new(State::default())),
-            ids: Arc::new(AtomicU64::new(1)),
-        }
-    }
-}
-impl NativeWebSocketAdapter for WsAdapter {
-    fn rejectClients(&self) -> Result<(), String> {
-        self.state.lock().unwrap().accepting = false;
-        Ok(())
-    }
-    fn register(
-        &self,
-        app: NestApplicationContext,
-        config: Arc<ApplicationConfig>,
-        _: Arc<dyn AbstractHttpAdapter>,
-    ) -> StreamFuture {
-        if let Err(err) = self.gateway.discover(&app) {
-            return Box::pin(async move { Err(err) });
-        }
+    fn attach(&self, config: &Arc<ApplicationConfig>) -> Result<HttpService, String> {
         let mut state = self.state.lock().unwrap();
-        let result = if self.gateway.getNamespaces().iter().any(|n| n != "/") {
+        if self.gateway.getNamespaces().iter().any(|n| n != "/") {
             Err("WsAdapter does not support namespaces. Use platform-socket.io for named namespaces.".into())
         } else if self.options.maxConnections == 0
             || self.options.maxConcurrentMessages == 0
@@ -143,7 +118,7 @@ impl NativeWebSocketAdapter for WsAdapter {
             Err("WebSocket connection, message and queue limits must be positive".into())
         } else if state.mount.is_some() {
             if state.config.ptr_eq(&Arc::downgrade(&config)) {
-                Ok(())
+                Err("Concurrent WS registration".into())
             } else {
                 Err("WebSocket adapter is attached to another application".into())
             }
@@ -161,22 +136,131 @@ impl NativeWebSocketAdapter for WsAdapter {
                 Box::pin(async move { upgrade(request, runtime, gateway, options, ids) })
             });
             config
-                .mountHttpService(&self.options.path, service)
+                .mountHttpService(&self.options.path, service.clone())
                 .map(|mount| {
                     state.shutdown = watch::channel(false).0;
                     state.config = Arc::downgrade(&config);
                     state.mount = Some(mount);
+                    service
                 })
-        };
-        Box::pin(async move { result })
+        }
+    }
+
+    pub fn setMessageParser(&self, parser: Option<WsMessageParser>) {
+        let current = self.state.lock().unwrap().parser.clone();
+        let previous = std::mem::replace(&mut *current.write().unwrap(), parser);
+        drop(previous);
+    }
+    pub fn withListener(mut self, port: u16, options: nest_websockets::ListenerOptions) -> Self {
+        self.listeners.insert(port, options);
+        self
+    }
+    pub fn new(gateway: Arc<WebSocketsController>, options: WsAdapterOptions) -> Self {
+        Self {
+            listeners: Default::default(),
+            children: Default::default(),
+            gateway,
+            options,
+            state: Arc::new(Mutex::new(State::default())),
+            ids: Arc::new(AtomicU64::new(1)),
+        }
+    }
+}
+impl nest_websockets::AbstractWsAdapter for WsAdapter {
+    fn controller(&self) -> &Arc<WebSocketsController> {
+        &self.gateway
+    }
+}
+impl NativeWebSocketAdapter for WsAdapter {
+    fn rejectClients(&self) -> Result<(), String> {
+        for (_, child) in self.children.lock().unwrap().iter() {
+            child.rejectClients()?;
+        }
+        self.state.lock().unwrap().accepting = false;
+        Ok(())
+    }
+    fn register(
+        &self,
+        app: NestApplicationContext,
+        config: Arc<ApplicationConfig>,
+        _: Arc<dyn AbstractHttpAdapter>,
+    ) -> StreamFuture {
+        {
+            let state = self.state.lock().unwrap();
+            if state.mount.is_some() {
+                let same = state.config.ptr_eq(&Arc::downgrade(&config));
+                return Box::pin(async move {
+                    if same {
+                        Ok(())
+                    } else {
+                        Err("WebSocket adapter is attached to another application".into())
+                    }
+                });
+            }
+        }
+        let adapter = self.clone();
+        Box::pin(async move {
+            let groups = adapter.gateway.discoverListeners(&app)?;
+            let mut children = Vec::new();
+            for (port, controller) in groups {
+                let mut options = adapter.listeners.get(&port).cloned().unwrap_or_default();
+                if let Some(host) = controller.listenerHost() {
+                    if !options.host.is_empty() && options.host != host {
+                        return Err(format!("Conflicting listener host on {port}"));
+                    }
+                    options.host = host.to_owned();
+                }
+                let child = Self::new(controller, adapter.options.clone());
+                child
+                    .setMessageParser(adapter.state.lock().unwrap().parser.read().unwrap().clone());
+                let service = child.attach(&Arc::new(ApplicationConfig::new(None)))?;
+                let listener = nest_websockets::DedicatedListener::bindWithOptions(
+                    port,
+                    &adapter.options.path,
+                    service,
+                    adapter.options.maxConnections,
+                    options,
+                )
+                .await?;
+                children.push((listener, child));
+            }
+            adapter.attach(&config)?;
+            *adapter.children.lock().unwrap() = children;
+            let init = async {
+                let list: Vec<_> = adapter
+                    .children
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(_, child)| child.gateway.clone())
+                    .collect();
+                for child in list {
+                    child.afterInit().await?;
+                }
+                adapter.gateway.afterInit().await
+            }
+            .await;
+            if init.is_err() {
+                let _ = adapter.close().await;
+            }
+            init
+        })
     }
     fn acceptClients(&self) -> Result<(), String> {
+        for (_, child) in self.children.lock().unwrap().iter() {
+            child.acceptClients()?;
+        }
         self.state.lock().unwrap().accepting = true;
         Ok(())
     }
     fn close(&self) -> StreamFuture {
+        let children = std::mem::take(&mut *self.children.lock().unwrap());
         let adapter = self.clone();
         Box::pin(async move {
+            for (listener, child) in children {
+                listener.close().await;
+                child.close().await?;
+            }
             let (mount, mut connections) = {
                 let mut state = adapter.state.lock().unwrap();
                 state.accepting = false;
@@ -288,18 +372,15 @@ async fn serveSocket(
     });
     let (mut sink, mut source) = websocket.split();
     if !*shutdown.borrow() {
-        let mut jobs = JoinSet::new();
+        let mut jobs = nest_websockets::merge_map_bounded::MergeMapBounded::new(concurrency);
         let read = async {
             if gateway.handleConnection(client.clone()).await.is_err() {
                 return;
             }
             loop {
-                while jobs.try_join_next().is_some() {}
-                if jobs.len() >= concurrency {
-                    jobs.join_next().await;
-                    continue;
-                }
-                let Some(Ok(message)) = source.next().await else {
+                let Some(Ok(message)) =
+                    crate::merge_map_bounded::next(&mut jobs, &mut source).await
+                else {
                     break;
                 };
                 let event = match message {
@@ -334,7 +415,8 @@ async fn serveSocket(
                         }
                     };
                     let _ = sender.send(value).await;
-                });
+                })
+                .await;
             }
         };
         let write = async {

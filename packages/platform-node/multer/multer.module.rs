@@ -2,20 +2,18 @@ use super::{
     MULTER_MODULE_ID, MULTER_MODULE_OPTIONS, MulterModuleAsyncOptions, MulterModuleOptions,
 };
 use nest_core::{
-    ModuleRef,
     injector::{
         instance_wrapper::{InjectionToken, Provider},
         module::ProviderRegistration,
     },
     interfaces::{ModuleDefinition, ModuleMetadata, NativeProvider},
-    middleware::{Middleware, MiddlewareBuilder, NestModule},
 };
 use std::sync::Arc;
 #[derive(Default)]
 pub struct MulterModule;
 impl MulterModule {
     fn metadata() -> ModuleMetadata {
-        let mut m = ModuleMetadata::new::<Self>("MulterModule").withMiddleware::<Self>();
+        let mut m = ModuleMetadata::new::<Self>("MulterModule");
         let id = nest_core::inspector::uuid_factory::UuidFactory::get(&format!(
             "MulterModule:{}",
             m.dynamicIdentity
@@ -42,23 +40,5 @@ impl MulterModule {
     }
     pub fn registerAsync(options: MulterModuleAsyncOptions) -> ModuleDefinition {
         Self::metadata().registerAsync(InjectionToken::named(MULTER_MODULE_OPTIONS), options)
-    }
-}
-impl NestModule for MulterModule {
-    fn configure(&self, consumer: &mut MiddlewareBuilder, module: ModuleRef) -> Result<(), String> {
-        let options = module
-            .get(
-                &InjectionToken::named(MULTER_MODULE_OPTIONS),
-                Default::default(),
-            )?
-            .one()?
-            .downcast::<MulterModuleOptions>()
-            .map_err(|_| "Invalid multer module options")?;
-        let middleware: Middleware = Arc::new(move |req, _, next| {
-            req.extensions.insertShared(options.clone());
-            Box::pin(async move { next().await })
-        });
-        consumer.apply(middleware).forRoutes("*")?;
-        Ok(())
     }
 }

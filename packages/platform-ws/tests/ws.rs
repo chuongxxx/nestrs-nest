@@ -69,20 +69,95 @@ async fn shares_http_listener_and_dispatches_websocket_events() {
                 }),
         )
         .unwrap();
+    let dedicated = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dedicated_addr = dedicated.local_addr().unwrap();
+    let metadata =
+        nest_websockets::GatewayMetadata::new("/", dedicated_addr.port(), "Dedicated").unwrap();
+    gateways
+        .registerGateway(Gateway::fromMetadata(metadata).subscribeMessage(
+            "echo",
+            |value, _| async move {
+                Ok(GatewayReply::Event(WsResponse {
+                    event: "separate".into(),
+                    data: value,
+                }))
+            },
+        ))
+        .unwrap();
+    drop(dedicated);
+    use nest_websockets::{ListenerOptions, rustls};
+    use rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
+    let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert = identity.cert.der().clone();
+    let tls = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.clone()],
+            PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert).unwrap();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ));
+    let secure = ListenerOptions {
+        host: dedicated_addr.ip().to_string(),
+        tls: Some(Arc::new(tls)),
+    };
     let app = Test::createTestingModule(Root::definition())
         .compile(TestingModuleOptions::default())
         .await
         .unwrap()
         .createNestApplication();
-    let adapter = Arc::new(WsAdapter::new(
-        gateways,
-        WsAdapterOptions {
-            maxConcurrentMessages: 2,
-            ..Default::default()
-        },
-    ));
+    let adapter = Arc::new(
+        WsAdapter::new(
+            gateways,
+            WsAdapterOptions {
+                maxConcurrentMessages: 2,
+                ..Default::default()
+            },
+        )
+        .withListener(dedicated_addr.port(), secure),
+    );
     app.useWebSocketAdapter(adapter.clone()).unwrap();
     let addr = app.listenWithHost(0, "127.0.0.1").await.unwrap();
+    timeout(Duration::from_secs(4), async {
+        let untrusted = tokio::net::TcpStream::connect(dedicated_addr)
+            .await
+            .unwrap();
+        assert!(
+            connector
+                .connect(ServerName::try_from("wrong.invalid").unwrap(), untrusted)
+                .await
+                .is_err()
+        );
+        let tcp = tokio::net::TcpStream::connect(dedicated_addr)
+            .await
+            .unwrap();
+        let encrypted = connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        let (mut isolated, _) =
+            tokio_tungstenite::client_async(format!("wss://{dedicated_addr}/ws"), encrypted)
+                .await
+                .unwrap();
+        isolated
+            .send(Message::text(r#"{"event":"echo","data":17}"#))
+            .await
+            .unwrap();
+        let reply = isolated.next().await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(reply.to_text().unwrap()).unwrap(),
+            json!({"event":"separate","data":17})
+        );
+        isolated.close(None).await.unwrap();
+    })
+    .await
+    .unwrap();
     timeout(Duration::from_secs(5), async {
         let mut tcp = TcpStream::connect(addr).await.unwrap();
         tcp.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
@@ -159,6 +234,11 @@ async fn shares_http_listener_and_dispatches_websocket_events() {
         assert_eq!(received, ["1", "2", "3", "4"]);
         socket.close(None).await.unwrap();
         app.close().await.unwrap();
+        assert!(
+            tokio::net::TcpStream::connect(dedicated_addr)
+                .await
+                .is_err()
+        );
     })
     .await
     .unwrap();
@@ -210,4 +290,28 @@ impl nest_core::helpers::context_utils::CanActivate for SocketGuard {
             Ok(valid)
         })
     }
+}
+
+#[tokio::test]
+async fn reject_inconsistent_hosts_on_a_shared_gateway_port() {
+    let app = nest_core::NestFactory::createApplicationContext(
+        &Root::definition(),
+        nest_core::NestFactoryOptions::embedded(),
+    )
+    .await
+    .unwrap();
+    for first in [None, Some("127.0.0.1")] {
+        let controller = WebSocketsController::default();
+        for (name, host) in [("first", first), ("second", Some("localhost"))] {
+            let mut gateway = Gateway::fromMetadata(
+                nest_websockets::GatewayMetadata::new("/", 9876, name).unwrap(),
+            );
+            if let Some(host) = host {
+                gateway = gateway.withHost(host)
+            }
+            controller.registerGateway(gateway).unwrap();
+        }
+        assert!(controller.discoverListeners(&app).is_err());
+    }
+    app.close(None).await.unwrap();
 }

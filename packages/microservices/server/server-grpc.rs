@@ -21,7 +21,8 @@ struct Runtime {
 
 #[derive(Clone)]
 pub struct ServerGrpc {
-    routes: Routes,
+    pub(crate) routes: Routes,
+    pub(crate) dynamic_paths: std::collections::HashSet<String>,
     options: GrpcOptions,
     tls: Option<ServerTlsConfig>,
     runtime: Arc<Mutex<Option<Runtime>>>,
@@ -30,6 +31,7 @@ impl ServerGrpc {
     pub fn new(routes: Routes, options: GrpcOptions) -> Self {
         Self {
             routes,
+            dynamic_paths: Default::default(),
             options,
             tls: None,
             runtime: Arc::default(),
@@ -38,6 +40,14 @@ impl ServerGrpc {
     pub fn withTls(mut self, tls: ServerTlsConfig) -> Self {
         self.tls = Some(tls);
         self
+    }
+    pub async fn listenWithContext(
+        &self,
+        app: &NestApplicationContext,
+    ) -> Result<SocketAddr, String> {
+        let mut server = self.clone();
+        crate::GrpcExplorer::bind(app, &mut server.routes)?;
+        server.listen().await
     }
     pub async fn listen(&self) -> Result<SocketAddr, String> {
         if self.options.maxConcurrentStreams == 0
@@ -103,9 +113,9 @@ impl ServerGrpc {
     }
 }
 impl NativeTransport for ServerGrpc {
-    fn start(&self, _: NestApplicationContext) -> StreamFuture {
+    fn start(&self, app: NestApplicationContext) -> StreamFuture {
         let server = self.clone();
-        Box::pin(async move { server.listen().await.map(|_| ()) })
+        Box::pin(async move { server.listenWithContext(&app).await.map(|_| ()) })
     }
     fn stop(&self) -> StreamFuture {
         let server = self.clone();

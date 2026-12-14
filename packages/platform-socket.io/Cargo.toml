@@ -19,12 +19,15 @@ nest-core = { package = "nestrs-nest", path = "../core", version = "0.2.2" }
 nest-websockets = { package = "nestrs-websockets", path = "../websockets", version = "0.1.2" }
 serde_json = "1.0.145"
 socketioxide = "0.17"
+socketioxide-core = "0.17"
 # The parser's 0.17.1 release switched to socketioxide-core 0.18.
 socketioxide-parser-common = "=0.17.0"
 tower-service = "0.3.3"
 tokio = { version = "1.47.1", features = ["rt", "sync", "macros"] }
 
 [dev-dependencies]
+rcgen="0.14"
+tokio-rustls={version="0.26",default-features=false,features=["ring","tls12"]}
 futures-util = { version = "0.3.31", features = ["sink"] }
 nest-testing = { package = "nestrs-testing", path = "../testing", version = "0.1.2" }
 tokio = { version = "1.47.1", features = ["rt-multi-thread", "macros", "time"] }

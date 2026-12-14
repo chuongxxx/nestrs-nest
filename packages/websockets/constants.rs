@@ -1,0 +1,13 @@
+pub const MESSAGE_MAPPING_METADATA: &str = "websockets:message_mapping";
+pub const MESSAGE_METADATA: &str = "message";
+pub const GATEWAY_SERVER_METADATA: &str = "websockets:is_socket";
+pub const GATEWAY_METADATA: &str = "websockets:is_gateway";
+pub const NAMESPACE_METADATA: &str = "namespace";
+pub const PORT_METADATA: &str = "port";
+pub const GATEWAY_OPTIONS: &str = "websockets:gateway_options";
+pub const PARAM_ARGS_METADATA: &str = nest_common::constants::ROUTE_ARGS_METADATA;
+pub const CONNECTION_EVENT: &str = "connection";
+pub const DISCONNECT_EVENT: &str = "disconnect";
+pub const CLOSE_EVENT: &str = "close";
+pub const ERROR_EVENT: &str = "error";
+pub const DEFAULT_MAX_CONCURRENT_MESSAGES: usize = 1000;

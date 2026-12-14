@@ -669,6 +669,11 @@ impl RoutesResolver {
         // Match the upstream request-scoped callback boundary: initialize the
         // controller and its class enhancers before any guard/pipe/interceptor
         // can fail. Error selection observes only the successful instances.
+        if let Some(module) = &route.controllerModule {
+            request.extensions.insert(module.clone());
+        } else {
+            request.extensions.remove::<crate::ModuleRef>();
+        }
         if let (Some(module), Some(wrapper)) = (&route.controllerModule, &route.instanceWrapper) {
             module
                 .resolveController(&wrapper.token, &context)

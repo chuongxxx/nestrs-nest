@@ -1,6 +1,6 @@
 use crate::{
-    JsonSocketOptions, ReadPacket, RpcContext, Server, Transport, WritePacket,
-    helpers::json_socket::{JsonSocketReader, writePacket},
+    JsonSocketOptions, ReadPacket, RpcContext, Server, Transport,
+    helpers::json_socket::{JsonSocketReader, writeFrame},
     transformPatternToRoute,
 };
 use nest_core::{NativeTransport, NestApplicationContext, adapters::StreamFuture};
@@ -11,7 +11,7 @@ use std::{
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{Mutex, mpsc, watch},
+    sync::{Mutex, watch},
     task::{JoinHandle, JoinSet},
 };
 
@@ -50,6 +50,7 @@ impl Drop for Running {
 
 #[derive(Clone)]
 pub struct ServerTCP {
+    pub events: crate::events::DriverEvents,
     handlers: Arc<Server>,
     options: TcpOptions,
     running: Arc<Mutex<Option<Running>>>,
@@ -60,6 +61,7 @@ impl ServerTCP {
     }
     pub fn withServer(options: TcpOptions, handlers: Arc<Server>) -> Self {
         Self {
+            events: Default::default(),
             options,
             handlers,
             running: Arc::new(Mutex::new(None)),
@@ -69,7 +71,25 @@ impl ServerTCP {
         &self.handlers
     }
 
+    pub fn on(&self, event: &str, callback: nest_common::interfaces::TransportEventCallback) {
+        self.events.on(event, callback)
+    }
     pub async fn listen(&self) -> Result<SocketAddr, String> {
+        let result = self.listen_inner().await;
+        match &result {
+            Ok(_address) => {
+                let was = self.events.status();
+                self.events.connected();
+                if was != Some("connected") {
+                    self.events.emitPayload("listening", *_address);
+                    self.events.emitText("listening", &_address.to_string());
+                }
+            }
+            Err(err) => self.events.failure(err),
+        }
+        result
+    }
+    async fn listen_inner(&self) -> Result<SocketAddr, String> {
         let mut running = self.running.lock().await;
         if let Some(server) = running.as_ref().filter(|server| !server.task.is_finished()) {
             return Ok(server.address);
@@ -108,6 +128,16 @@ impl ServerTCP {
             .map(|server| server.address)
     }
     pub async fn close(&self) -> Result<(), String> {
+        let result = self.close_inner().await;
+        if let Err(error) = &result {
+            self.events.failure(error)
+        } else if self.events.status() != Some("disconnected") {
+            self.events.disconnected();
+            self.events.emit("close", "close");
+        }
+        result
+    }
+    async fn close_inner(&self) -> Result<(), String> {
         let mut state = self.running.lock().await;
         let Some(mut running) = state.take() else {
             return Ok(());
@@ -126,9 +156,38 @@ impl ServerTCP {
     }
 }
 impl NativeTransport for ServerTCP {
-    fn start(&self, _: NestApplicationContext) -> StreamFuture {
-        let server = self.clone();
-        Box::pin(async move { server.listen().await.map(|_| ()) })
+    fn onTransportPayload(
+        &self,
+        key: nest_common::interfaces::TransportEventKey,
+        callback: nest_common::interfaces::TransportPayloadCallback,
+    ) -> bool {
+        self.events.onPayload(key, callback);
+        true
+    }
+    fn onTransportEvent(
+        &self,
+        event: &str,
+        callback: nest_common::interfaces::TransportEventCallback,
+    ) -> bool {
+        if matches!(
+            event,
+            "registered" | "starting" | "running" | "stopping" | "failed"
+        ) {
+            return false;
+        }
+        self.events.on(event, callback);
+        true
+    }
+    fn start(&self, app: NestApplicationContext) -> StreamFuture {
+        let mut server = self.clone();
+        Box::pin(async move {
+            server.handlers = crate::MicroservicesModule::setupListeners(
+                &app,
+                &server.handlers,
+                crate::Transport::TCP,
+            )?;
+            server.listen().await.map(|_| ())
+        })
     }
     fn stop(&self) -> StreamFuture {
         let server = self.clone();
@@ -169,7 +228,8 @@ async fn handleConnection(
 ) -> std::io::Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut reader = JsonSocketReader::new(reader, options.socket.clone());
-    let (responses, mut outbound) = mpsc::channel(options.responseQueue);
+    let (responses, mut outbound) =
+        crate::helpers::tcp_socket::TcpSocket::new(options.socket.clone(), options.responseQueue);
     let read = async move {
         let mut requests = JoinSet::new();
         loop {
@@ -190,7 +250,8 @@ async fn handleConnection(
     };
     let write = async move {
         while let Some(response) = outbound.recv().await {
-            writePacket(&mut writer, &response, &options.socket).await?;
+            let frame = response?;
+            writeFrame(&mut writer, &frame.bytes, &options.socket).await?;
         }
         Ok(())
     };
@@ -208,9 +269,14 @@ async fn dispatchPacket(
     server: Arc<Server>,
     peer: SocketAddr,
     packet: ReadPacket,
-    responses: mpsc::Sender<WritePacket>,
+    responses: crate::helpers::tcp_socket::TcpSocket,
 ) {
     let context = RpcContext {
+        args: crate::BaseRpcContext::new(vec![
+            Arc::new(peer),
+            Arc::new(transformPatternToRoute(&packet.pattern)),
+            Arc::new(packet.metadata.clone()),
+        ]),
         transport: Transport::TCP,
         pattern: transformPatternToRoute(&packet.pattern),
         metadata: packet.metadata.clone(),
@@ -218,7 +284,7 @@ async fn dispatchPacket(
     };
     server
         .dispatch(packet, context, |response| async {
-            responses.send(response).await.is_ok()
+            responses.sendMessage(response).await
         })
         .await;
 }

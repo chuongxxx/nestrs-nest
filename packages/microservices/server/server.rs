@@ -1,4 +1,4 @@
-use crate::{ReadPacket, RpcContext, RpcException, WritePacket, transformPatternToRoute};
+use crate::{ReadPacket, RpcContext, RpcException, transformPatternToRoute};
 use futures_util::{Stream, StreamExt};
 use nest_core::{
     HttpError, NativeResultStream, RouteFailure, helpers::external_proxy::ExternalCallback,
@@ -13,8 +13,7 @@ use std::{
 };
 
 pub type RpcStream = Pin<Box<dyn Stream<Item = Result<Value, RpcException>> + Send + 'static>>;
-type HandlerFuture = Pin<Box<dyn Future<Output = Result<RpcResult, RpcException>> + Send>>;
-pub type MessageHandler = Arc<dyn Fn(Value, RpcContext) -> HandlerFuture + Send + Sync>;
+pub use crate::interfaces::message_handler::MessageHandler;
 pub enum RpcResult {
     Value(Value),
     Stream(RpcStream),
@@ -37,8 +36,30 @@ struct Handlers {
 #[derive(Default)]
 pub struct Server {
     handlers: RwLock<HashMap<String, Handlers>>,
+    base: Option<Arc<Server>>,
+    regex_handlers: RwLock<Vec<(crate::MsPatternMatch, MessageHandler)>>,
+    entries: RwLock<Vec<crate::MicroserviceEntrypointMetadata>>,
+    pub exceptions: Arc<crate::RpcExceptionsHandler>,
 }
 impl Server {
+    pub(crate) fn forListener(self: &Arc<Self>) -> Self {
+        Self {
+            base: Some(self.clone()),
+            exceptions: self.exceptions.clone(),
+            ..Default::default()
+        }
+    }
+    fn exact(&self, pattern: &str) -> Option<Handlers> {
+        let discovered = self.handlers.read().unwrap().get(pattern).cloned();
+        let base = self.base.as_ref().and_then(|s| s.exact(pattern));
+        match (base, discovered) {
+            (Some(mut existing), Some(next)) if next.message.is_none() => {
+                existing.events.extend(next.events);
+                Some(existing)
+            }
+            (base, next) => next.or(base),
+        }
+    }
     #[cfg(any(
         feature = "redis",
         feature = "nats",
@@ -46,49 +67,11 @@ impl Server {
         feature = "kafka"
     ))]
     pub(crate) fn patterns(&self) -> Vec<String> {
-        self.handlers.read().unwrap().keys().cloned().collect()
-    }
-    pub(crate) async fn dispatch<F, Fut>(
-        &self,
-        packet: ReadPacket,
-        context: RpcContext,
-        mut reply: F,
-    ) -> bool
-    where
-        F: FnMut(WritePacket) -> Fut,
-        Fut: Future<Output = bool>,
-    {
-        use nest_core::helpers::rethrow::invoke_callback;
-        let Some(id) = packet.id.clone() else {
-            return matches!(
-                invoke_callback(|| self.handleEvent(packet, context)).await,
-                Ok(Ok(()))
-            );
-        };
-        let result = invoke_callback(|| self.handleMessage(packet, context))
-            .await
-            .unwrap_or_else(|_| Err(RpcException::internal()));
-        let mut stream = match result {
-            Ok(result) => result.intoStream(),
-            Err(error) => {
-                return reply(WritePacket::error(&id, error.intoError())).await;
-            }
-        };
-        loop {
-            let response = match invoke_callback(|| stream.next()).await {
-                Ok(Some(Ok(value))) => WritePacket::next(&id, value),
-                Ok(Some(Err(error))) => WritePacket::error(&id, error.intoError()),
-                Ok(None) => WritePacket::complete(&id),
-                Err(_) => WritePacket::error(&id, RpcException::internal().intoError()),
-            };
-            let complete = response.isDisposed;
-            if !reply(response).await {
-                return false;
-            }
-            if complete {
-                return true;
-            }
-        }
+        let mut all = self.base.as_ref().map(|s| s.patterns()).unwrap_or_default();
+        all.extend(self.handlers.read().unwrap().keys().cloned());
+        all.sort();
+        all.dedup();
+        all
     }
     pub fn addScopedHandler<T, F, Fut>(
         &self,
@@ -229,12 +212,33 @@ impl Server {
         }
         pattern.to_string()
     }
+    pub fn registerEntrypoint(&self, entry: crate::MicroserviceEntrypointMetadata) {
+        self.entries.write().unwrap().push(entry)
+    }
+    pub fn getEntrypoints(&self) -> Vec<crate::MicroserviceEntrypointMetadata> {
+        self.entries.read().unwrap().clone()
+    }
+    pub fn addRegexHandler(&self, re: crate::MsPatternMatch, handler: MessageHandler) {
+        self.regex_handlers.write().unwrap().push((re, handler))
+    }
     fn lookup(&self, pattern: &str) -> Option<Handlers> {
-        if let Some(h) = self.handlers.read().unwrap().get(pattern).cloned() {
+        if let Some(h) = self.exact(pattern) {
             return Some(h);
         }
         let route = Self::getRouteFromPattern(pattern);
-        self.handlers.read().unwrap().get(&route).cloned()
+        self.exact(&route)
+            .or_else(|| {
+                self.regex_handlers
+                    .read()
+                    .unwrap()
+                    .iter()
+                    .find(|(re, _)| re.is_match(pattern))
+                    .map(|(_, handler)| Handlers {
+                        message: Some(handler.clone()),
+                        events: vec![],
+                    })
+            })
+            .or_else(|| self.base.as_ref()?.lookup(pattern))
     }
     pub fn getHandlerByPattern(&self, pattern: &str) -> Option<MessageHandler> {
         let handlers = self.lookup(pattern)?;
@@ -250,9 +254,7 @@ impl Server {
         let handler = self.getHandlerByPattern(&scope.pattern);
         match handler {
             Some(handler) => handler(message.data, scope).await,
-            None => Err(RpcException::new(
-                "There is no matching message handler defined in the remote service.",
-            )),
+            None => Err(RpcException::new(crate::constants::NO_MESSAGE_HANDLER)),
         }
     }
     pub async fn handleEvent(

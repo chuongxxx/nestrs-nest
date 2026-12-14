@@ -14,6 +14,7 @@ use std::{any::TypeId, marker::PhantomData, sync::Arc};
 
 /// Bound to the selected module. Keep only weak references to the application.
 pub struct RpcContextCreator<T> {
+    config: std::sync::Weak<nest_core::ApplicationConfig>,
     module: ModuleRef,
     key: String,
     creator: ExternalContextCreator,
@@ -41,13 +42,14 @@ impl<T: Send + Sync + 'static> RpcContextCreator<T> {
             controller: TypeId::of::<T>(),
             methodName: method.into(),
             contextType: "rpc".into(),
-            metadataKey: "rpc:args".into(),
+            metadataKey: crate::constants::PARAM_ARGS_METADATA.into(),
             parameters: Default::default(),
             paramsFactory: None,
             enhancers: Default::default(),
             options: Default::default(),
         };
         Ok(Self {
+            config: Arc::downgrade(&app.applicationConfig()),
             module: ModuleRef::new(container, &module),
             key,
             creator: ExternalContextCreator::new(container),
@@ -100,7 +102,8 @@ impl<T: Send + Sync + 'static> RpcContextCreator<T> {
         bind: impl FnOnce(Arc<T>) -> CallHandlerWithArgs,
     ) -> Result<ExternalCallback, String> {
         let host = self.resolve(id).await?;
-        self.creator
+        let mut callback = self
+            .creator
             .createForHostInContext(
                 self.definition.clone(),
                 bind(host),
@@ -109,6 +112,29 @@ impl<T: Send + Sync + 'static> RpcContextCreator<T> {
                 id,
                 self.inherit_global,
             )
-            .await
+            .await?;
+        if self.inherit_global
+            && let Some(config) = self.config.upgrade()
+        {
+            for hook in config.getGlobalPreRequestHooks().into_iter().rev() {
+                let hook = hook
+                    .downcast::<nest_common::PreRequestHook>()
+                    .map_err(|_| "Invalid RPC preRequest hook")?;
+                let inner = callback;
+                let label = self.definition.methodName.clone();
+                callback = Arc::new(move |args| {
+                    let mut ctx =
+                        nest_core::helpers::execution_context_host::ExecutionContextHost::new(
+                            args.clone(),
+                            Some(TypeId::of::<T>()),
+                            Some(label.clone()),
+                        );
+                    ctx.setType("rpc");
+                    let inner = inner.clone();
+                    hook(ctx, Arc::new(move || inner(args.clone())))
+                });
+            }
+        }
+        Ok(callback)
     }
 }

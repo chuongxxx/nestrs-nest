@@ -1,3 +1,31 @@
+#[path = "base-rpc.context.rs"]
+pub mod base_rpc_context;
+pub use base_rpc_context::{BaseRpcContext, RpcContext};
 #[path = "tcp.context.rs"]
 pub mod tcp_context;
-pub use tcp_context::{RpcContext, TcpContext};
+pub use tcp_context::TcpContext;
+#[cfg(feature = "redis")]
+#[path = "redis.context.rs"]
+pub mod redis_context;
+#[cfg(feature = "redis")]
+pub use redis_context::RedisContext;
+#[cfg(feature = "nats")]
+#[path = "nats.context.rs"]
+pub mod nats_context;
+#[cfg(feature = "nats")]
+pub use nats_context::NatsContext;
+#[cfg(feature = "mqtt")]
+#[path = "mqtt.context.rs"]
+pub mod mqtt_context;
+#[cfg(feature = "mqtt")]
+pub use mqtt_context::MqttContext;
+#[cfg(feature = "rmq")]
+#[path = "rmq.context.rs"]
+pub mod rmq_context;
+#[cfg(feature = "rmq")]
+pub use rmq_context::RmqContext;
+#[cfg(feature = "kafka")]
+#[path = "kafka.context.rs"]
+pub mod kafka_context;
+#[cfg(feature = "kafka")]
+pub use kafka_context::KafkaContext;

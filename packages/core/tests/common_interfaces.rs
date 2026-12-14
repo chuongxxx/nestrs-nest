@@ -447,7 +447,7 @@ async fn transport_lifecycle_events_and_global_registration() {
     )
     .unwrap();
     Micro::useGlobalInterceptors(&svc, vec![Arc::new(|_, next| next())]).unwrap();
-    Micro::registerPreRequestHook(&svc, vec![Arc::new(|_, _| Box::pin(async { Ok(()) }))]);
+    Micro::registerPreRequestHook(&svc, vec![Arc::new(|_, next| next())]);
     let config = ctx.applicationConfig();
     assert!(config.getIoAdapter().is_some());
     assert_eq!(config.getGlobalGuards().len(), 1);

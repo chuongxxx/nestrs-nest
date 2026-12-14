@@ -32,3 +32,19 @@ fn foreign_response_preserves_business_fields() {
     let native = json!({"id":"a","status":"error","err":null,"response":null,"isDisposed":false});
     assert_eq!(Response::deserialize(native.clone()), native);
 }
+
+#[test]
+fn native_metadata_excludes_repeated_or_non_text_values() {
+    use nest_microservices::{hasPacketMetadata, toPacketMetadata};
+    let metadata = toPacketMetadata([
+        ("text", Some("a")),
+        ("binary", None),
+        ("repeat", Some("x")),
+        ("repeat", Some("y")),
+        ("repeat", Some("z")),
+    ]);
+    assert_eq!(metadata.len(), 1);
+    assert_eq!(metadata["text"], "a");
+    assert!(hasPacketMetadata(Some(&metadata)));
+    assert!(!hasPacketMetadata(None));
+}

@@ -2,10 +2,16 @@ use serde_json::Value;
 use std::fmt;
 
 #[derive(Clone, Debug)]
-pub struct RpcException(Value);
+pub struct RpcException(Value, pub(super) Kind);
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Kind {
+    Public,
+    Internal,
+    Retry,
+}
 impl RpcException {
     pub fn new(error: impl Into<Value>) -> Self {
-        Self(error.into())
+        Self(error.into(), Kind::Public)
     }
     pub fn getError(&self) -> &Value {
         &self.0
@@ -14,7 +20,7 @@ impl RpcException {
         self.0
     }
     pub fn internal() -> Self {
-        Self::new("Internal server error")
+        Self("Internal server error".into(), Kind::Internal)
     }
 }
 impl RpcException {

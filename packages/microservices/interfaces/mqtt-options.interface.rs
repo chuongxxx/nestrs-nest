@@ -61,12 +61,15 @@ impl MqttOptions {
     }
 }
 
-pub(crate) async fn ready(driver: &mut EventLoop) -> Result<(), RpcException> {
+pub(crate) async fn ready(
+    driver: &mut EventLoop,
+    events: &crate::events::DriverEvents,
+) -> Result<(), RpcException> {
     loop {
-        if matches!(
-            driver.poll().await.map_err(mqttError)?,
-            Event::Incoming(Incoming::ConnAck(_))
-        ) {
+        if let Event::Incoming(Incoming::ConnAck(ack)) = driver.poll().await.map_err(mqttError)? {
+            events.transition("connected", "");
+            events.emitPayload("connect", ack);
+            events.emitText("connect", "connected");
             return Ok(());
         }
     }

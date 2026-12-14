@@ -1,7 +1,8 @@
 use super::{ClientProxy, ResponseStream, client_proxy::ClientFuture};
 use crate::{
     PacketMetadata, ReadPacket, RedisOptions, RpcException,
-    interfaces::redis_options::replyChannel, transformPatternToRoute,
+    interfaces::redis_options::{self, replyChannel},
+    transformPatternToRoute,
 };
 use futures_util::{Stream, StreamExt, stream};
 use redis::{AsyncCommands, Client, Msg, aio::MultiplexedConnection};
@@ -18,6 +19,7 @@ struct Connection {
     shutdown: watch::Sender<bool>,
 }
 struct Pending {
+    events: crate::events::DriverEvents,
     messages: Pin<Box<dyn Stream<Item = Msg> + Send>>,
     id: String,
     shutdown: watch::Receiver<bool>,
@@ -28,6 +30,7 @@ struct Pending {
 }
 
 pub struct ClientRedis {
+    events: crate::events::DriverEvents,
     client: Client,
     options: RedisOptions,
     connection: Mutex<Option<Connection>>,
@@ -39,6 +42,7 @@ impl ClientRedis {
         let client = Client::open(options.url.as_str()).map_err(redisError)?;
         let requests = Arc::new(Semaphore::new(options.maxInFlight));
         Ok(Self {
+            events: Default::default(),
             client,
             options,
             connection: Mutex::new(None),
@@ -55,9 +59,7 @@ impl ClientRedis {
                 connection.shutdown.subscribe(),
             ));
         }
-        let publisher = self
-            .client
-            .get_multiplexed_async_connection()
+        let publisher = redis_options::publisher(&self.client, self.events.clone())
             .await
             .map_err(redisError)?;
         let (shutdown, signal) = watch::channel(false);
@@ -65,7 +67,35 @@ impl ClientRedis {
             publisher: publisher.clone(),
             shutdown,
         });
+        drop(current);
+        self.events.transition("connected", "");
+        self.events.emit("connect", "pub");
+        self.events.emit("ready", "pub");
         Ok((publisher, signal))
+    }
+
+    async fn invalidate(
+        &self,
+        signal: &watch::Receiver<bool>,
+        error: redis::RedisError,
+    ) -> RpcException {
+        let mut guard = self.connection.lock().await;
+        if guard
+            .as_ref()
+            .is_some_and(|c| signal.same_channel(&c.shutdown.subscribe()))
+        {
+            if let Some(old) = guard.take() {
+                old.shutdown.send_replace(true);
+            }
+            drop(guard);
+            self.events.emitPayload("error", ("pub", error.to_string()));
+            self.events.emitText("error", &error.to_string());
+            self.events.disconnected();
+            self.events.emit("close", "pub");
+            self.events.transition("reconnecting", "");
+            self.events.emit("reconnecting", "pub");
+        }
+        redisError(error)
     }
     fn encode(&self, packet: ReadPacket) -> Result<Vec<u8>, RpcException> {
         let body = serde_json::to_vec(&packet).map_err(|_| RpcException::internal())?;
@@ -79,20 +109,45 @@ impl ClientRedis {
 }
 
 impl ClientProxy for ClientRedis {
+    fn events(&self) -> Option<&crate::events::DriverEvents> {
+        Some(&self.events)
+    }
     fn connect(&self) -> ClientFuture<'_, ()> {
         Box::pin(async move {
-            timeout(self.options.timeout, self.publisher())
-                .await
-                .map_err(|_| timeoutError())??;
-            Ok(())
+            let result: Result<(), RpcException> = (Box::pin(async move {
+                timeout(self.options.timeout, self.publisher())
+                    .await
+                    .map_err(|_| timeoutError())??;
+                Ok(())
+            }))
+            .await;
+            match &result {
+                Ok(()) => {
+                    self.events.connected();
+                }
+                Err(err) => self.events.failure(err),
+            }
+            result
         })
     }
     fn close(&self) -> ClientFuture<'_, ()> {
         Box::pin(async move {
-            if let Some(connection) = self.connection.lock().await.take() {
-                connection.shutdown.send_replace(true);
+            let result: Result<(), RpcException> = (Box::pin(async move {
+                if let Some(connection) = self.connection.lock().await.take() {
+                    connection.shutdown.send_replace(true);
+                }
+                Ok(())
+            }))
+            .await;
+            match &result {
+                Ok(()) => {
+                    self.events.disconnected();
+                    self.events.emit("close", "pub");
+                    self.events.emit("end", "pub");
+                }
+                Err(err) => self.events.failure(err),
             }
-            Ok(())
+            result
         })
     }
     fn request(
@@ -123,14 +178,17 @@ impl ClientProxy for ClientRedis {
                     biased;
                     _ = shutdown.changed() => return Err(disconnected()),
                     result = async {
-                        let mut subscriber = self.client.get_async_pubsub().await?;
-                        subscriber.subscribe(replyChannel(&channel)).await?;
+                        let subscriber = redis_options::subscriber(
+                            &self.client, self.events.clone(), vec![replyChannel(&channel)]).await?;
+                        self.events.emit("connect","sub");
+                        self.events.emit("ready","sub");
                         publisher.publish::<_, _, usize>(channel, payload).await?;
-                        Ok::<_, redis::RedisError>(subscriber.into_on_message())
-                    } => result.map_err(redisError)?,
+                        Ok::<_, redis::RedisError>(subscriber)
+                    } =>match result{Ok(stream)=>stream,Err(err)=>return Err(self.invalidate(&shutdown,err).await)},
                 };
                 let pending = Pending {
-                    messages: Box::pin(messages),
+                    events: self.events.clone(),
+                    messages,
                     id,
                     shutdown,
                     deadline,
@@ -159,7 +217,7 @@ impl ClientProxy for ClientRedis {
                 tokio::select! {
                     biased;
                     _ = shutdown.changed() => Err(disconnected()),
-                    result = publisher.publish::<_, _, usize>(channel, payload) => result.map(|_| ()).map_err(redisError),
+                    result = publisher.publish::<_, _, usize>(channel, payload) =>match result{Ok(_)=>Ok(()),Err(err)=>Err(self.invalidate(&shutdown,err).await)},
                 }
             }).await.map_err(|_| timeoutError())?
         })
@@ -219,4 +277,11 @@ fn timeoutError() -> RpcException {
 }
 fn redisError(error: redis::RedisError) -> RpcException {
     RpcException::new(error.to_string())
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.events.emit("close", "sub");
+        self.events.emit("end", "sub");
+    }
 }

@@ -2,17 +2,16 @@ use super::{ClientProxy, ResponseStream, client_proxy::ClientFuture};
 use crate::{
     KafkaOptions, PacketMetadata, RpcException,
     interfaces::kafka_options::{
-        CORRELATION_ID, NEST_ERR, NEST_IS_DISPOSED, REPLY_PARTITION, REPLY_TOPIC, fromKafkaPayload,
-        headerValue, kafkaError, validateTopic,
+        CORRELATION_ID, REPLY_PARTITION, REPLY_TOPIC, headerValue, kafkaError, validateTopic,
     },
     transformPatternToRoute,
 };
 use futures_util::stream;
 use rdkafka::{
-    Message, Offset, TopicPartitionList,
-    consumer::{Consumer, StreamConsumer},
+    Message,
+    consumer::Consumer,
     message::{Header, OwnedHeaders},
-    producer::{FutureProducer, FutureRecord, Producer},
+    producer::{FutureRecord, Producer},
 };
 use serde_json::Value;
 use std::{sync::Arc, time::Duration};
@@ -22,21 +21,58 @@ use tokio::{
 };
 use uuid::Uuid;
 
+use std::{collections::HashMap, sync::Mutex as SyncMutex};
+use tokio::sync::mpsc;
+type Replies = Arc<
+    SyncMutex<
+        HashMap<
+            String,
+            (
+                String,
+                mpsc::Sender<Result<crate::WritePacket, RpcException>>,
+            ),
+        >,
+    >,
+>;
 struct Connection {
-    producer: FutureProducer,
+    membership: Option<watch::Receiver<Option<crate::helpers::kafka_group::Membership>>>,
+    replies: Replies,
+    group_task: Option<tokio::task::JoinHandle<()>>,
+    worker: Option<tokio::task::JoinHandle<()>>,
+    producer: crate::KafkaProducer,
+    consumer: Option<Arc<crate::KafkaConsumer>>,
     closed: watch::Sender<bool>,
 }
 struct Pending {
-    consumer: StreamConsumer,
+    replies: Replies,
+    rx: mpsc::Receiver<Result<crate::WritePacket, RpcException>>,
     id: String,
     closed: watch::Receiver<bool>,
     deadline: Instant,
-    limit: usize,
     finished: bool,
     _permit: OwnedSemaphorePermit,
 }
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.replies.lock().unwrap().remove(&self.id);
+    }
+}
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.closed.send_replace(true);
+        if let Some(task) = self.group_task.take() {
+            task.abort();
+        }
+        if let Some(worker) = self.worker.take() {
+            worker.abort();
+        }
+    }
+}
 pub struct ClientKafka {
+    assignments: watch::Sender<crate::PreviousAssignment>,
+    events: crate::events::DriverEvents,
     options: KafkaOptions,
+    subscriptions: std::sync::RwLock<std::collections::BTreeSet<String>>,
     connection: Mutex<Option<Connection>>,
     requests: Arc<Semaphore>,
 }
@@ -45,93 +81,268 @@ impl ClientKafka {
         options.validate()?;
         let capacity = options.maxInFlight;
         Ok(Self {
+            events: Default::default(),
+            assignments: watch::channel(Default::default()).0,
             options,
+            subscriptions: Default::default(),
             connection: Mutex::new(None),
             requests: Arc::new(Semaphore::new(capacity)),
         })
     }
+    pub fn subscribeToResponseOf(&self, pattern: Value) {
+        self.subscriptions
+            .write()
+            .unwrap()
+            .insert(Self::getResponsePatternName(&transformPatternToRoute(
+                &pattern,
+            )));
+    }
+    pub fn getConsumerAssignments(&self) -> crate::PreviousAssignment {
+        self.assignments.borrow().clone()
+    }
+    async fn partition(
+        &self,
+        topic: &str,
+        mut closed: watch::Receiver<bool>,
+    ) -> Result<i32, RpcException> {
+        let mut assignments = self.assignments.subscribe();
+        loop {
+            if *closed.borrow() {
+                return Err(disconnected());
+            }
+            if let Some(p) = assignments.borrow_and_update().get(topic).copied() {
+                return Ok(p);
+            }
+            tokio::select! {_=closed.changed()=>return Err(disconnected()),result=assignments.changed()=>{result.map_err(|_|disconnected())?;}}
+        }
+    }
+    pub async fn currentProducer(&self) -> Option<crate::KafkaProducer> {
+        self.connection
+            .lock()
+            .await
+            .as_ref()
+            .map(|v| v.producer.clone())
+    }
+    pub async fn currentConsumer(&self) -> Option<Arc<crate::KafkaConsumer>> {
+        self.connection.lock().await.as_ref()?.consumer.clone()
+    }
+
+    pub(crate) async fn commitGroup(
+        &self,
+        offsets: &rdkafka::TopicPartitionList,
+    ) -> Result<bool, RpcException> {
+        let membership = {
+            let guard = self.connection.lock().await;
+            let Some(rx) = guard.as_ref().and_then(|conn| conn.membership.as_ref()) else {
+                return Ok(false);
+            };
+            let value = rx.borrow().clone();
+            value.ok_or_else(|| RpcException::new("Kafka group is rebalancing"))?
+        };
+        tokio::time::timeout(self.options.timeout, membership.commit(offsets.clone()))
+            .await
+            .map_err(kafkaError)?
+            .map_err(kafkaError)?;
+        Ok(true)
+    }
     pub fn getResponsePatternName(pattern: &str) -> String {
         format!("{pattern}.reply")
     }
-    async fn producer(&self) -> Result<(FutureProducer, watch::Receiver<bool>), RpcException> {
+    async fn producer(
+        &self,
+    ) -> Result<(crate::KafkaProducer, watch::Receiver<bool>), RpcException> {
         let mut current = self.connection.lock().await;
-        if let Some(existing) = current.as_ref() {
+        if let Some(existing) = current
+            .as_ref()
+            .filter(|v| v.worker.as_ref().is_none_or(|t| !t.is_finished()))
+        {
             return Ok((existing.producer.clone(), existing.closed.subscribe()));
         }
         let group = format!("{}-client", self.options.groupId);
-        let producer: FutureProducer = self.options.config(&group).create().map_err(kafkaError)?;
+        let context = crate::KafkaClientContext::fromOptions(&self.options).await?;
+        let producer: crate::KafkaProducer = self
+            .options
+            .config(&group)
+            .create_with_context(context.clone())
+            .map_err(kafkaError)?;
         let (closed, signal) = watch::channel(false);
-        *current = Some(Connection {
+        let topics = self.subscriptions.read().unwrap().clone();
+        let replies = Replies::default();
+        let mut connection = Connection {
+            membership: None,
             producer: producer.clone(),
+            consumer: None,
             closed,
-        });
+            worker: None,
+            group_task: None,
+            replies: replies.clone(),
+        };
+        if !topics.is_empty() {
+            for topic in &topics {
+                validateTopic(topic)?
+            }
+
+            let config = self.options.config(&group);
+            let consumer = Arc::new(
+                config
+                    .create_with_context::<_, crate::KafkaConsumer>(context.clone())
+                    .map_err(kafkaError)?,
+            );
+            let nest_protocol = !self
+                .options
+                .properties
+                .contains_key("partition.assignment.strategy");
+            self.assignments.send_replace(Default::default());
+            if nest_protocol {
+                let (membership, rx) = watch::channel(None);
+                connection.membership = Some(rx);
+                let security = crate::helpers::kafka_group::Security::new(
+                    &self.options.security_properties(),
+                    context,
+                )
+                .map_err(kafkaError)?;
+                let coordinator = crate::helpers::kafka_group::Group {
+                    security,
+                    membership,
+                    brokers: self.options.brokers.clone(),
+                    group,
+                    topics: topics.into_iter().collect(),
+                    consumer: consumer.clone(),
+                    events: self.events.clone(),
+                    assignments: self.assignments.clone(),
+                };
+                connection.group_task = Some(tokio::spawn(coordinator.run(signal.clone())));
+            } else {
+                consumer
+                    .subscribe(&topics.iter().map(String::as_str).collect::<Vec<_>>())
+                    .map_err(kafkaError)?;
+            }
+            connection.consumer = Some(consumer.clone());
+            connection.worker = Some(tokio::spawn(readReplies(
+                consumer,
+                nest_protocol,
+                signal.clone(),
+                self.assignments.clone(),
+                replies,
+                self.options.maxPayloadBytes,
+                self.events.clone(),
+            )));
+        }
+        *current = Some(connection);
         Ok((producer, signal))
     }
-    async fn responseConsumer(&self, topic: String) -> Result<StreamConsumer, RpcException> {
-        let group = format!("{}-reply-{}", self.options.groupId, Uuid::new_v4());
-        let config = self.options.config(&group);
-        let (limit, partition) = (self.options.timeout, self.options.replyPartition);
-        tokio::task::spawn_blocking(move || {
-            let consumer: StreamConsumer = config.create().map_err(kafkaError)?;
-            use rdkafka::error::{KafkaError, RDKafkaErrorCode};
-            let until = std::time::Instant::now() + limit;
-            let remaining = || until.saturating_duration_since(std::time::Instant::now());
-            let mut backoff = Duration::from_millis(25);
-            // A freshly created partition may not have a leader yet. Only
-            // retry metadata lookup, never the application message.
-            let (_, high) = loop {
-                let result = consumer
-                    .fetch_metadata(Some(&topic), remaining())
-                    .and_then(|_| consumer.fetch_watermarks(&topic, partition, remaining()));
-                match result {
-                    Ok(offsets) => break offsets,
-                    Err(KafkaError::MetadataFetch(
-                        RDKafkaErrorCode::NotLeaderForPartition
-                        | RDKafkaErrorCode::LeaderNotAvailable
-                        | RDKafkaErrorCode::UnknownTopicOrPartition,
-                    )) if remaining() > backoff => {
-                        std::thread::sleep(backoff);
-                        backoff = (backoff * 2).min(Duration::from_millis(250));
-                    }
-                    Err(error) => return Err(kafkaError(error)),
-                }
-            };
-            let mut offsets = TopicPartitionList::new();
-            offsets
-                .add_partition_offset(&topic, partition, Offset::Offset(high))
-                .map_err(kafkaError)?;
-            consumer.assign(&offsets).map_err(kafkaError)?;
-            Ok(consumer)
-        })
-        .await
-        .map_err(kafkaError)?
+}
+async fn readReplies(
+    consumer: Arc<crate::KafkaConsumer>,
+    nest_protocol: bool,
+    mut stop: watch::Receiver<bool>,
+    assignments: watch::Sender<crate::PreviousAssignment>,
+    replies: Replies,
+    limit: usize,
+    events: crate::events::DriverEvents,
+) {
+    let mut tick = tokio::time::interval(Duration::from_millis(50));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    if !nest_protocol {
+        events.transition("rebalancing", "rebalancing");
+    }
+    loop {
+        tokio::select! {
+        biased;
+        _=stop.changed()=>break,
+        _=tick.tick(),if !nest_protocol=>{
+        let Ok(owned)=consumer.assignment()else{continue};
+        let next=crate::KafkaReplyPartitionAssigner::owned(&owned);
+        let changed=next!=*assignments.borrow();
+        if changed{
+        events.transition("rebalancing","rebalancing");
+        let ready=!next.is_empty();assignments.send_replace(next);
+        if ready{events.connected()}
+        }
+        },
+        received=consumer.recv()=>{
+        let message=match received{Ok(m)=>m,Err(err)=>{events.emit("error",&err.to_string());continue}};
+        let Some(id)=headerValue(&message,CORRELATION_ID)else{continue};
+        let sink=replies.lock().unwrap().get(id).filter(|(topic,_)|topic==message.topic()).map(|(_,tx)|tx.clone());
+        let Some(sink)=sink else{continue};
+        let packet=if crate::KafkaParser::getMessageSize(&message)>limit{Err(RpcException::new("Kafka reply exceeds the configured size limit"))}else{
+        let Some(value)=crate::KafkaResponseDeserializer::deserialize(&message)else{continue};Ok(value)
+        };
+        // The group heartbeat runs independently. Preserve order and apply
+        // backpressure instead of discarding a reply when the reader is slow.
+        tokio::select!{_=stop.changed()=>break, result=sink.send(packet)=>if result.is_err(){replies.lock().unwrap().remove(id);}}
+        }
+        }
     }
 }
 impl ClientProxy for ClientKafka {
+    fn events(&self) -> Option<&crate::events::DriverEvents> {
+        Some(&self.events)
+    }
     fn connect(&self) -> ClientFuture<'_, ()> {
         Box::pin(async move {
-            deadline(Instant::now() + self.options.timeout, async {
-                let (producer, _) = self.producer().await?;
-                let limit = self.options.timeout;
-                tokio::task::spawn_blocking(move || {
-                    producer
-                        .client()
-                        .fetch_metadata(None, limit)
-                        .map(|_| ())
-                        .map_err(kafkaError)
+            let result: Result<(), RpcException> = (Box::pin(async move {
+                deadline(Instant::now() + self.options.timeout, async {
+                    let (producer, closed) = self.producer().await?;
+                    let topics = self.subscriptions.read().unwrap().clone();
+                    for topic in topics {
+                        self.partition(&topic, closed.clone()).await?;
+                    }
+                    let limit = self.options.timeout;
+                    tokio::task::spawn_blocking(move || {
+                        producer
+                            .client()
+                            .fetch_metadata(None, limit)
+                            .map(|_| ())
+                            .map_err(kafkaError)
+                    })
+                    .await
+                    .map_err(kafkaError)?
                 })
                 .await
-                .map_err(kafkaError)?
-            })
-            .await
+            }))
+            .await;
+            match &result {
+                Ok(()) => {
+                    self.events.connected();
+                }
+                Err(err) => self.events.failure(err),
+            }
+            result
         })
     }
     fn close(&self) -> ClientFuture<'_, ()> {
         Box::pin(async move {
-            if let Some(connection) = self.connection.lock().await.take() {
-                connection.closed.send_replace(true);
+            let result: Result<(), RpcException> = (Box::pin(async move {
+                let mut current = self.connection.lock().await;
+                if let Some(mut connection) = current.take() {
+                    connection.closed.send_replace(true);
+                    if let Some(task) = connection.group_task.take() {
+                        let _ = task.await;
+                    }
+                    if let Some(worker) = connection.worker.take() {
+                        let _ = worker.await;
+                    }
+                    if let Some(consumer) = connection.consumer.take() {
+                        consumer.unsubscribe();
+                        tokio::task::spawn_blocking(move || drop(consumer))
+                            .await
+                            .map_err(kafkaError)?;
+                    }
+                    self.assignments.send_replace(Default::default());
+                    drop(current);
+                    self.events.transition("stopped", "stop");
+                }
+                Ok(())
+            }))
+            .await;
+            match &result {
+                Ok(()) => {
+                    self.events.disconnected();
+                }
+                Err(err) => self.events.failure(err),
             }
-            Ok(())
+            result
         })
     }
     fn request(
@@ -146,26 +357,20 @@ impl ClientProxy for ClientKafka {
             validateTopic(&topic)?;
             let responseTopic = Self::getResponsePatternName(&topic);
             validateTopic(&responseTopic)?;
+            {
+                let subscriptions = self.subscriptions.read().unwrap();
+                if !subscriptions.contains(&responseTopic) {
+                    return Err(RpcException::new(format!(
+                        "No subscription to {responseTopic}"
+                    )));
+                }
+            }
             let mut payload = crate::KafkaRequestSerializer::serialize(
                 data,
                 metadata,
                 self.options.maxPayloadBytes,
             )?;
             let id = Uuid::new_v4().to_string();
-            let partition = self.options.replyPartition.to_string();
-            let headers = std::mem::take(&mut payload.headers)
-                .insert(Header {
-                    key: CORRELATION_ID,
-                    value: Some(id.as_str()),
-                })
-                .insert(Header {
-                    key: REPLY_TOPIC,
-                    value: Some(responseTopic.as_str()),
-                })
-                .insert(Header {
-                    key: REPLY_PARTITION,
-                    value: Some(partition.as_str()),
-                });
             deadline(time, async {
                 let permit = self
                     .requests
@@ -174,27 +379,51 @@ impl ClientProxy for ClientKafka {
                     .await
                     .map_err(|_| disconnected())?;
                 let (producer, mut closed) = self.producer().await?;
-                let consumer = tokio::select! {
-                    biased;
-                    _ = closed.changed() => return Err(disconnected()),
-                    result = async {
-                        let consumer = self.responseConsumer(responseTopic).await?;
-                        publish(&producer, &topic, &payload, headers, self.options.timeout).await?;
-                        Ok::<_, RpcException>(consumer)
-                    } => result?,
+                let partition = self
+                    .partition(&responseTopic, closed.clone())
+                    .await?
+                    .to_string();
+                let headers = std::mem::take(&mut payload.headers)
+                    .insert(Header {
+                        key: CORRELATION_ID,
+                        value: Some(id.as_str()),
+                    })
+                    .insert(Header {
+                        key: REPLY_TOPIC,
+                        value: Some(responseTopic.as_str()),
+                    })
+                    .insert(Header {
+                        key: REPLY_PARTITION,
+                        value: Some(partition.as_str()),
+                    });
+                let (tx, rx) = mpsc::channel(128);
+                let replies = {
+                    let state = self.connection.lock().await;
+                    let live = state.as_ref().ok_or_else(disconnected)?;
+                    if !closed.same_channel(&live.closed.subscribe()) {
+                        return Err(disconnected());
+                    }
+                    live.replies.clone()
                 };
-                Ok(Box::pin(stream::unfold(
-                    Pending {
-                        consumer,
-                        id,
-                        closed,
-                        deadline: time,
-                        limit: self.options.maxPayloadBytes,
-                        finished: false,
-                        _permit: permit,
-                    },
-                    nextResponse,
-                )) as ResponseStream)
+                replies
+                    .lock()
+                    .unwrap()
+                    .insert(id.clone(), (responseTopic, tx));
+                let pending = Pending {
+                    replies,
+                    rx,
+                    id,
+                    closed: closed.clone(),
+                    deadline: time,
+                    finished: false,
+                    _permit: permit,
+                };
+                tokio::select! {
+                biased;
+                _=closed.changed()=>return Err(disconnected()),
+                result=publish(&producer,&topic,&payload,headers,self.options.timeout)=>result?,
+                }
+                Ok(Box::pin(stream::unfold(pending, nextResponse)) as ResponseStream)
             })
             .await
         })
@@ -222,7 +451,7 @@ impl ClientProxy for ClientKafka {
 }
 
 async fn publish(
-    producer: &FutureProducer,
+    producer: &crate::KafkaProducer,
     topic: &str,
     payload: &crate::kafka_request_serializer::KafkaRequest,
     headers: OwnedHeaders,
@@ -251,41 +480,27 @@ async fn nextResponse(mut pending: Pending) -> Option<(Result<Value, RpcExceptio
     if pending.finished {
         return None;
     }
-    loop {
-        let result = tokio::select! {
-            biased;
-            _ = pending.closed.changed() => Err(disconnected()),
-            result = deadline(pending.deadline, async { pending.consumer.recv().await.map(|message| message.detach()).map_err(kafkaError) }) => result,
-        };
-        let message = match result {
-            Ok(message) => message,
-            Err(error) => {
-                pending.finished = true;
-                return Some((Err(error), pending));
+    let result = tokio::select! {
+    biased;
+    _=pending.closed.changed()=>Err(disconnected()),
+    result=timeout_at(pending.deadline,pending.rx.recv())=>match result{
+    Ok(Some(packet))=>packet,
+    Ok(None)=>Err(RpcException::new("Kafka reply consumer stopped")),
+    Err(_)=>Err(RpcException::new("Kafka operation timed out")),
+    }
+    };
+    match result {
+        Err(error) => {
+            pending.finished = true;
+            Some((Err(error), pending))
+        }
+        Ok(packet) => {
+            pending.finished = packet.isDisposed;
+            if let Some(error) = packet.err {
+                return Some((Err(RpcException::new(error)), pending));
             }
-        };
-        if headerValue(&message, CORRELATION_ID) != Some(pending.id.as_str()) {
-            continue;
+            packet.response.map(|value| (Ok(value), pending))
         }
-        if crate::KafkaParser::getMessageSize(&message) > pending.limit {
-            pending.finished = true;
-            return Some((
-                Err(RpcException::new(
-                    "Kafka reply exceeds the configured size limit",
-                )),
-                pending,
-            ));
-        }
-        if let Some(error) = headerValue(&message, NEST_ERR) {
-            pending.finished = true;
-            let error = serde_json::from_str::<Value>(error).unwrap_or_else(|_| error.into());
-            return Some((Err(RpcException::new(error)), pending));
-        }
-        pending.finished = headerValue(&message, NEST_IS_DISPOSED).is_some();
-        if pending.finished && message.payload().is_none() {
-            return None;
-        }
-        return Some((Ok(fromKafkaPayload(message.payload())), pending));
     }
 }
 async fn deadline<T>(
