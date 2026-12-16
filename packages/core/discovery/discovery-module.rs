@@ -6,14 +6,20 @@ use crate::{
         module::ProviderRegistration,
         modules_container::ModulesContainer,
     },
-    interfaces::{ModuleDefinition, ModuleMetadata, NativeProvider},
+    interfaces::{ModuleDefinition, ModuleMetadata, NativeModule, NativeProvider},
     services::Reflector,
 };
 use std::sync::{Arc, Weak};
 #[derive(Default)]
 pub struct DiscoveryModule;
 impl DiscoveryModule {
+    // Keep the expression-style API compatible with existing applications.
     pub fn definition() -> ModuleDefinition {
+        <Self as NativeModule>::definition()
+    }
+}
+impl NativeModule for DiscoveryModule {
+    fn definition() -> ModuleDefinition {
         let mut metadata = ModuleMetadata::new::<Self>("DiscoveryModule");
         let deps = vec![
             DependencySpec::required(InjectionToken::of::<Weak<ModulesContainer>>()),
