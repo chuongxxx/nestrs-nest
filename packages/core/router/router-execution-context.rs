@@ -226,6 +226,9 @@ pub struct HandlerMetadata {
     /// Native type checks/conversions after pipes and DTO decoding. Unlike
     /// application handler errors these failures are rejected client inputs.
     pub parameterValidators: std::collections::BTreeMap<usize, ParamDecoder>,
+    /// Native validation hints for generated transport bindings.
+    #[doc(hidden)]
+    pub parameterValidation: std::collections::BTreeMap<usize, nest_common::NativeDtoValidation>,
     /// Local class/method layers are retained for explicit metadata inheritance.
     pub nativeEnhancerLayers: Option<(NativeHttpEnhancers, NativeHttpEnhancers)>,
     pub enhancerBindings: Vec<crate::helpers::context_utils::native_enhancers::Binding>,
@@ -274,6 +277,7 @@ impl HandlerMetadata {
             parameterSchemas: Default::default(),
             parameterDecoders: Default::default(),
             parameterValidators: Default::default(),
+            parameterValidation: Default::default(),
             nativeEnhancerLayers: None,
             enhancerBindings: vec![],
             guards: vec![],
@@ -718,15 +722,18 @@ impl RouterExecutionContext {
                 let value = if Self::isPipeable(param.kind) {
                     let mut pipes = metadata.pipes.clone();
                     pipes.extend(param.pipes.clone());
-                    Self::getParamValue(
-                        value,
-                        ArgumentMetadata {
-                            metatype: param.metatype,
-                            r#type: param.kind,
-                            data: param.data.clone(),
-                            schema: metadata.parameterSchemas.get(&param.index).cloned().or_else(||param.schema.clone()),
-                        },
-                        &pipes,
+                    nest_common::withRouteDtoValidation(
+                        metadata.parameterValidation.get(&param.index).copied(),
+                        Self::getParamValue(
+                            value,
+                            ArgumentMetadata {
+                                metatype: param.metatype,
+                                r#type: param.kind,
+                                data: param.data.clone(),
+                                schema: metadata.parameterSchemas.get(&param.index).cloned().or_else(||param.schema.clone()),
+                            },
+                            &pipes,
+                        ),
                     )
                     .await
                     .inspect_err(|_| markRejectedByPipes(Some(&req.rejected)))?
@@ -913,6 +920,14 @@ impl RouterExecutionContext {
                 .any(|p| p.index == *index && Self::isPipeable(p.kind))
         }) {
             return Err("parameter schema requires a pipeable route parameter".into());
+        }
+        if metadata.parameterValidation.keys().any(|index| {
+            !metadata
+                .params
+                .iter()
+                .any(|p| p.index == *index && Self::isPipeable(p.kind))
+        }) {
+            return Err("DTO validation requires a pipeable route parameter".into());
         }
         if metadata
             .parameterDecoders

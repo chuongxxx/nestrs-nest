@@ -76,11 +76,54 @@ impl Default for ValidationPipeOptions {
     }
 }
 
-type DtoDecoder = Arc<
+type DtoDecodeFn =
     dyn Fn(Value, &ValidatorOptions) -> Result<(Instance, Value), Vec<ValidationError>>
         + Send
-        + Sync,
->;
+        + Sync;
+type DtoDecoder = Arc<DtoDecodeFn>;
+
+/// Native DTO metadata carried with one parameter's pipe chain. Explicit
+/// per-pipe decoder registration still takes precedence.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct NativeDtoValidation {
+    metatype: TypeId,
+    optional: bool,
+    decode: fn(Value, &ValidatorOptions) -> Result<(Instance, Value), Vec<ValidationError>>,
+}
+
+impl NativeDtoValidation {
+    #[doc(hidden)]
+    pub fn of<T: DeserializeOwned + Serialize + validator::Validate + Send + Sync + 'static>(
+        optional: bool,
+    ) -> Self {
+        Self {
+            metatype: TypeId::of::<T>(),
+            optional,
+            decode: |input, options| {
+                decode_dto(input, options, &crate::interfaces::SerdeTransformer, &Default::default(),
+                    &validate_native_dto::<T>)
+            },
+        }
+    }
+}
+
+tokio::task_local! {
+    static ROUTE_DTO: Option<NativeDtoValidation>;
+}
+
+#[doc(hidden)]
+pub async fn withRouteDtoValidation<F: std::future::Future>(
+    dto: Option<NativeDtoValidation>,
+    pipes: F,
+) -> F::Output {
+    if dto.is_some() || ROUTE_DTO.try_with(Option::is_some).unwrap_or(false) {
+        ROUTE_DTO.scope(dto, pipes).await
+    } else {
+        pipes.await
+    }
+}
+
 type AsyncValidation = Arc<
     dyn Fn(
             Instance,
@@ -130,12 +173,7 @@ impl ValidationPipe {
     >(
         self,
     ) -> Self {
-        self.withValidator::<T>(|dto, options| {
-            dto.validate()
-                .err()
-                .map(|errors| validationErrors(errors, options.stopAtFirstError))
-                .unwrap_or_default()
-        })
+        self.withValidator::<T>(validate_native_dto::<T>)
     }
     pub fn withValidator<T>(
         self,
@@ -172,27 +210,7 @@ impl ValidationPipe {
         self.decoders.insert(
             TypeId::of::<T>(),
             Arc::new(move |input, opts| {
-                let dto: T = transformer
-                    .plainToInstance(input.clone(), &options)
-                    .map_err(|error| vec![ValidationError::new("", error.to_string())])?;
-                let mut errors = validate.validate(&dto, opts);
-                let mut output = input;
-                if opts.whitelist {
-                    let serialized = transformer
-                        .classToPlain(&dto, &options)
-                        .map_err(|error| vec![ValidationError::new("", error.to_string())])?;
-                    filterProperties(
-                        &mut output,
-                        &serialized,
-                        opts.forbidNonWhitelisted,
-                        "",
-                        &mut errors,
-                    );
-                }
-                if !errors.is_empty() {
-                    return Err(errors);
-                }
-                Ok((Arc::new(dto), output))
+                decode_dto(input, opts, &transformer, &options, &validate)
             }),
         );
         self
@@ -251,7 +269,7 @@ impl ValidationPipe {
         if metadata.r#type == "custom" && !self.options.validateCustomDecorators {
             return Ok(value);
         }
-        let (dto, json) = self.decode(value, decoder, metatype, metadata)?;
+        let (dto, json) = self.decode(value, decoder.as_ref(), metatype, metadata)?;
         let errors = validator(dto.clone(), self.options.validatorOptions.clone()).await;
         if !errors.is_empty() {
             return Err(self.createExceptionFactory(errors));
@@ -276,7 +294,18 @@ impl ValidationPipe {
                 "async validator requires transformAsync".into(),
             ));
         }
-        let Some(decoder) = metatype.and_then(|id| self.decoders.get(&id)) else {
+        let registered = metatype.and_then(|id| self.decoders.get(&id));
+        let native = ROUTE_DTO.try_with(|dto| *dto).ok().flatten()
+            .filter(|dto| Some(dto.metatype) == metatype);
+        if registered.is_none()
+            && native.is_some_and(|dto| dto.optional)
+            && matches!(asHttpValue(&value), Some(HttpValue::Null))
+        {
+            return Ok(value);
+        }
+        let decoder = registered.map(Arc::as_ref)
+            .or_else(|| native.as_ref().map(|dto| &dto.decode as &DtoDecodeFn));
+        let Some(decoder) = decoder else {
             if self.options.validatorOptions.forbidUnknownValues
                 && metatype.is_some()
                 && asHttpValue(&value).is_some_and(|value| matches!(value, HttpValue::Object(_)))
@@ -302,7 +331,7 @@ impl ValidationPipe {
     fn decode(
         &self,
         value: Instance,
-        decoder: &DtoDecoder,
+        decoder: &DtoDecodeFn,
         metatype: Option<TypeId>,
         metadata: &PipeArgumentMetadata,
     ) -> Result<(Instance, Value), HttpError> {
@@ -310,7 +339,11 @@ impl ValidationPipe {
             self.createExceptionFactory(vec![ValidationError::new("", "Invalid value")])
         })?;
         if let Some(id) = metatype {
-            if matches!(input, HttpValue::Bytes(_)) && self.hasValidationRules(id) {
+            if matches!(input, HttpValue::Bytes(_))
+                && (self.hasValidationRules(id)
+                    || ROUTE_DTO.try_with(|dto| dto.is_some_and(|dto| dto.metatype == id))
+                        .unwrap_or(false))
+            {
                 return Err(self.createExceptionFactory(vec![ValidationError::new(
                     metadata.data.as_deref().unwrap_or(metadata.r#type),
                     "Validation failed (object is expected)",
@@ -396,6 +429,41 @@ impl NativePipe for ValidationPipe {
     }
 }
 native_pipe!(ValidationPipe);
+
+fn validate_native_dto<T: validator::Validate>(
+    dto: &T,
+    opts: &ValidatorOptions,
+) -> Vec<ValidationError> {
+    dto.validate()
+        .err()
+        .map(|errors| validationErrors(errors, opts.stopAtFirstError))
+        .unwrap_or_default()
+}
+
+fn decode_dto<T: Send + Sync + 'static>(
+    input: Value,
+    opts: &ValidatorOptions,
+    transformer: &impl crate::interfaces::TransformerPackage<T>,
+    options: &crate::interfaces::ClassTransformOptions,
+    validate: &impl crate::interfaces::ValidatorPackage<T>,
+) -> Result<(Instance, Value), Vec<ValidationError>> {
+    let dto = transformer
+        .plainToInstance(input.clone(), options)
+        .map_err(|error| vec![ValidationError::new("", error)])?;
+    let mut errors = validate.validate(&dto, opts);
+    let mut output = input;
+    if opts.whitelist {
+        let serialized = transformer
+            .classToPlain(&dto, options)
+            .map_err(|error| vec![ValidationError::new("", error)])?;
+        filterProperties(&mut output, &serialized, opts.forbidNonWhitelisted, "", &mut errors);
+    }
+    if errors.is_empty() {
+        Ok((Arc::new(dto), output))
+    } else {
+        Err(errors)
+    }
+}
 
 fn findNestedBinaryValues(input: &HttpValue, paths: &[Vec<String>]) -> Vec<ValidationError> {
     let mut errors = Vec::new();
