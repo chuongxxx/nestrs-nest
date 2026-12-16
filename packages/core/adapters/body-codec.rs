@@ -1,5 +1,7 @@
-use super::{HttpValue, RequestFailure, parse_form};
-use crate::helpers::json_value::from_json;
+use super::{HttpValue, parse_form};
+use crate::{HttpError, helpers::json_value::from_json};
+use nest_common::{BadRequestException, HttpException, HttpExceptionOptions};
+use std::{fmt, sync::Arc};
 
 pub fn parseLimit(input: &str) -> Result<usize, String> {
     let input = input.trim();
@@ -82,15 +84,143 @@ fn poisoned(value: &serde_json::Value) -> bool {
         _ => false,
     }
 }
+
+/// Marks a native JSON syntax error until the adapter's exception boundary.
+/// The original request body is intentionally not retained, logged, or echoed.
+#[derive(Debug)]
+struct JsonSyntaxFailure(String);
+
+impl fmt::Display for JsonSyntaxFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+impl std::error::Error for JsonSyntaxFailure {}
+
+pub(in crate::adapters) fn map_parser_exception(error: HttpError) -> HttpError {
+    if let Some(syntax) = error.typedCause::<JsonSyntaxFailure>() {
+        return BadRequestException::withDescriptionOrOptions(
+            syntax.0.clone(),
+            HttpExceptionOptions {
+                cause: Some(Arc::new(JsonSyntaxFailure(syntax.0.clone()))),
+                ..Default::default()
+            },
+        )
+        .into();
+    }
+    // Express maps transport-side 4xx errors to an HttpException before custom
+    // filters. Intrinsic exceptions and server errors keep their identity.
+    if let HttpError::Http { status, .. } = error.responseError()
+        && (400..500).contains(status)
+    {
+        let message =
+            crate::exceptions::base_exception_filter::BaseExceptionFilter::publicHttpErrorMessage(
+                &error,
+            );
+        let mapped: HttpError = HttpException::new(message, *status).into();
+        return mapped.withCause(error);
+    }
+    error
+}
+
+fn parser_http_error(status: u16, message: impl Into<String>) -> HttpError {
+    HttpError::Http {
+        status,
+        message: message.into(),
+        expose: true,
+    }
+}
+
+fn json_syntax_error(message: impl Into<String>) -> HttpError {
+    let message = message.into();
+    HttpError::new(400, message.clone()).withCause(JsonSyntaxFailure(message))
+}
+
+/// Normalize deterministic syntax diagnostics to the reference adapter's
+/// JavaScript string offsets without echoing fragments of client input.
+/// Other syntax errors still get the same typed 400 with a safe message.
+fn json_syntax_message(text: &str, error: &serde_json::Error) -> String {
+    let display = error.to_string();
+    let kind = display.split(" at line ").next().unwrap_or_default();
+    let line_offset = text
+        .match_indices('\n')
+        .map(|(i, _)| i + 1)
+        .nth(error.line().saturating_sub(2))
+        .filter(|_| error.line() > 1)
+        .unwrap_or(0);
+    let mut offset = if error.is_eof() {
+        text.len()
+    } else {
+        (line_offset + error.column().saturating_sub(1)).min(text.len())
+    };
+    while !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let before = &text[..offset];
+    let prev = before
+        .trim_end_matches([' ', '\t', '\r', '\n'])
+        .chars()
+        .next_back();
+    let diag = match kind {
+        "key must be a string" if prev == Some(',') => {
+            "Expected double-quoted property name in JSON"
+        }
+        "key must be a string" => "Expected property name or '}' in JSON",
+        "EOF while parsing an object" if prev == Some('{') => {
+            "Expected property name or '}' in JSON"
+        }
+        "EOF while parsing a string" => "Unterminated string in JSON",
+        "expected `:`" => "Expected ':' after property name in JSON",
+        "expected `,` or `}`" => "Expected ',' or '}' after property value in JSON",
+        "expected `,` or `]`" => "Expected ',' or ']' after array element in JSON",
+        "trailing comma" if text.as_bytes().get(offset) == Some(&b'}') => {
+            "Expected double-quoted property name in JSON"
+        }
+        "trailing characters" => "Unexpected non-whitespace character after JSON",
+        _ if error.is_eof() => return "Unexpected end of JSON input".into(),
+        _ => return "Invalid JSON body".into(),
+    };
+    // JavaScript counts UTF-16 code units, not UTF-8 bytes. CRLF is one line
+    // break; V8 also counts a standalone CR as a break.
+    let mut line = 1usize;
+    let mut column = 1usize;
+    let mut was_cr = false;
+    for ch in before.chars() {
+        match ch {
+            '\r' => {
+                line += 1;
+                column = 1;
+            }
+            '\n' => {
+                if !was_cr {
+                    line += 1;
+                }
+                column = 1;
+            }
+            _ => column += ch.len_utf16(),
+        }
+        was_cr = ch == '\r';
+    }
+    format!(
+        "{diag} at position {} (line {line} column {column})",
+        before.encode_utf16().count()
+    )
+}
+
 pub(super) fn parse_body(
     raw: &[u8],
     content_type: &str,
     header: Option<&str>,
-) -> Result<HttpValue, RequestFailure> {
+) -> Result<HttpValue, HttpError> {
     let charset = header
         .and_then(getCharset)
         .unwrap_or_else(|| "utf-8".into());
-    let unsupported = || RequestFailure::new(415, "Unsupported charset");
+    let unsupported = || {
+        parser_http_error(
+            415,
+            format!("unsupported charset \"{}\"", charset.to_ascii_uppercase()),
+        )
+    };
     if content_type == "application/json" || content_type.ends_with("+json") {
         if !charset.starts_with("utf-") {
             return Err(unsupported());
@@ -99,15 +229,18 @@ pub(super) fn parse_body(
         if text.is_empty() {
             return Ok(HttpValue::Object(Default::default()));
         }
-        let invalid = || RequestFailure::new(400, "Invalid JSON body");
-        let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| invalid())?;
-        if !(value.is_array() || value.is_object()) || poisoned(&value) {
-            return Err(invalid());
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|error| json_syntax_error(json_syntax_message(&text, &error)))?;
+        if !(value.is_array() || value.is_object()) {
+            return Err(json_syntax_error("Invalid JSON body"));
         }
-        from_json(value).map_err(|_| invalid())
+        if poisoned(&value) {
+            return Err(HttpError::new(400, "Invalid JSON body"));
+        }
+        from_json(value).map_err(|_| HttpError::new(400, "Invalid JSON body"))
     } else if content_type == "application/x-www-form-urlencoded" {
         if raw.iter().filter(|b| **b == b'&').count() >= 1000 {
-            return Err(RequestFailure::new(413, "Too many parameters"));
+            return Err(parser_http_error(413, "Too many parameters"));
         }
         match charset.as_str() {
             "utf-8" => Ok(HttpValue::Object(parse_form(raw))),

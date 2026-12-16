@@ -1670,3 +1670,91 @@ fn console_level_colors_and_resets_match_each_method() {
         assert!(line.ends_with(&expected), "{line:?}");
     }
 }
+
+#[test]
+fn validation_stop_at_first_error_is_per_property_for_native_sync_and_async() {
+    use nest_common::contracts::pipe::PipeArgumentMetadata;
+    use serde::{Deserialize, Serialize};
+    use serde_json::{Value, json};
+
+    #[derive(Deserialize, Serialize)]
+    struct UserDto {
+        email: String,
+        name: String,
+    }
+    impl validator::Validate for UserDto {
+        fn validate(&self) -> Result<(), validator::ValidationErrors> {
+            let mut errors = validator::ValidationErrors::new();
+            if self.name.len() < 5 {
+                errors.add(
+                    "name",
+                    validator::ValidationError::new("min_length")
+                        .with_message("name too short".into()),
+                );
+            }
+            if !self.name.contains('x') {
+                errors.add(
+                    "name",
+                    validator::ValidationError::new("contains")
+                        .with_message("name must contain x".into()),
+                );
+            }
+            if !self.email.contains('@') {
+                errors.add(
+                    "email",
+                    validator::ValidationError::new("email").with_message("invalid email".into()),
+                );
+            }
+            Err(errors)
+        }
+    }
+    let base = ValidationPipe::new(ValidationPipeOptions {
+        transform: true,
+        errorFormat: ValidationErrorFormat::Grouped,
+        validatorOptions: ValidatorOptions {
+            stopAtFirstError: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let configured = |_: &UserDto, options: &ValidatorOptions| {
+        assert!(options.stopAtFirstError);
+        vec![
+            ValidationError::new("name", "name too short"),
+            ValidationError::new("email", "invalid email"),
+        ]
+    };
+    let metadata = PipeArgumentMetadata {
+        r#type: "body",
+        metatype: Some(std::any::TypeId::of::<UserDto>()),
+        data: None,
+        schema: None,
+    };
+    let expected =
+        serde_json::from_str::<Value>(include_str!("fixtures/validation_stop_first.json")).unwrap();
+    for pipe in [
+        base.clone().withValidatedDto::<UserDto>(),
+        base.clone().withValidatorPackage::<UserDto>(configured),
+        base.withAsyncValidatorPackage::<UserDto>(move |user: Arc<UserDto>, options| async move {
+            tokio::task::yield_now().await;
+            configured(&user, &options)
+        }),
+    ] {
+        let error =
+            run(pipe.transformAsync(Arc::new(json!({"name":"abc", "email":"xyz"})), &metadata))
+                .err()
+                .expect("fixture should fail");
+        let HttpError::Exception {
+            status: 400,
+            response,
+            ..
+        } = error.responseError()
+        else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert_eq!(
+            nest_common::contracts::json_value::to_json(response).unwrap(),
+            expected
+        );
+    }
+}

@@ -130,10 +130,10 @@ impl ValidationPipe {
     >(
         self,
     ) -> Self {
-        self.withValidator::<T>(|dto, _| {
+        self.withValidator::<T>(|dto, options| {
             dto.validate()
                 .err()
-                .map(validationErrors)
+                .map(|errors| validationErrors(errors, options.stopAtFirstError))
                 .unwrap_or_default()
         })
     }
@@ -190,9 +190,6 @@ impl ValidationPipe {
                     );
                 }
                 if !errors.is_empty() {
-                    if opts.stopAtFirstError {
-                        errors.truncate(1);
-                    }
                     return Err(errors);
                 }
                 Ok((Arc::new(dto), output))
@@ -255,11 +252,8 @@ impl ValidationPipe {
             return Ok(value);
         }
         let (dto, json) = self.decode(value, decoder, metatype, metadata)?;
-        let mut errors = validator(dto.clone(), self.options.validatorOptions.clone()).await;
+        let errors = validator(dto.clone(), self.options.validatorOptions.clone()).await;
         if !errors.is_empty() {
-            if self.options.validatorOptions.stopAtFirstError {
-                errors.truncate(1);
-            }
             return Err(self.createExceptionFactory(errors));
         }
         if self.options.transform {
@@ -652,7 +646,13 @@ fn filterProperties(
     }
 }
 
-fn validationErrors(errors: validator::ValidationErrors) -> Vec<ValidationError> {
+// class-validator stops after the first failed constraint on each property,
+// not after the first property. Normalize before collecting constraints into
+// a sorted map so the first reported constraint is still selected.
+fn validationErrors(
+    errors: validator::ValidationErrors,
+    first_per_property: bool,
+) -> Vec<ValidationError> {
     use validator::ValidationErrorsKind;
     errors
         .into_errors()
@@ -662,6 +662,7 @@ fn validationErrors(errors: validator::ValidationErrors) -> Vec<ValidationError>
                 property: property.to_string(),
                 constraints: errors
                     .into_iter()
+                    .take(if first_per_property { 1 } else { usize::MAX })
                     .map(|error| {
                         let code = error.code.into_owned();
                         let message = error
@@ -675,7 +676,7 @@ fn validationErrors(errors: validator::ValidationErrors) -> Vec<ValidationError>
             },
             ValidationErrorsKind::Struct(errors) => ValidationError {
                 property: property.into_owned(),
-                children: validationErrors(*errors),
+                children: validationErrors(*errors, first_per_property),
                 ..Default::default()
             },
             ValidationErrorsKind::List(errors) => ValidationError {
@@ -684,7 +685,7 @@ fn validationErrors(errors: validator::ValidationErrors) -> Vec<ValidationError>
                     .into_iter()
                     .map(|(index, errors)| ValidationError {
                         property: index.to_string(),
-                        children: validationErrors(*errors),
+                        children: validationErrors(*errors, first_per_property),
                         ..Default::default()
                     })
                     .collect(),

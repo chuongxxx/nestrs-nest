@@ -438,3 +438,125 @@ async fn explicit_parser_uses_first_matching_type_limit_and_middleware_boundary(
     assert_eq!(count.load(Ordering::SeqCst),13);
     app.close().await.unwrap();
 }
+
+#[derive(Deserialize, Clone)]
+struct CoreHttpParityCase {
+    method: String,
+    path: String,
+    request: Option<String>,
+    charset: Option<String>,
+    status: u16,
+    filter: Option<String>,
+    response: serde_json::Value,
+}
+
+#[derive(Default)]
+struct CoreHttpParityController;
+#[Controller]
+impl CoreHttpParityController {
+    #[Post("parse")]
+    fn parse(&self, #[Body] value: HttpValue) -> HttpValue {
+        value
+    }
+}
+#[Module(controllers = [CoreHttpParityController])]
+#[derive(Default)]
+struct CoreHttpParityModule;
+
+fn marked_exception_filter<T: Send + Sync + 'static>(
+    name: &'static str,
+) -> nest_core::router::interfaces::exceptions_filter_interface::SelectedExceptionFilter {
+    use nest_core::router::interfaces::exceptions_filter_interface::{
+        ExceptionFilterSelector, SelectedExceptionFilter,
+    };
+    SelectedExceptionFilter {
+        selector: ExceptionFilterSelector::forType::<T>(),
+        func: Arc::new(move |_, _, response| {
+            Box::pin(async move {
+                response
+                    .lock()
+                    .unwrap()
+                    .headers
+                    .insert("x-parity-filter".into(), vec![name.to_owned()]);
+                // Same default response as the reference filter calling super.catch().
+                Ok(false)
+            })
+        }),
+    }
+}
+
+async fn run_core_http_parity(workers: usize, repeat: usize) {
+    let app = NestFactory::createHttp(
+        CoreHttpParityModule::definition(),
+        NestFactoryOptions {
+            workers,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    app.useGlobalSelectedFilters(vec![
+        marked_exception_filter::<nest_common::HttpException>("HttpException"),
+        marked_exception_filter::<nest_common::BadRequestException>("BadRequestException"),
+        marked_exception_filter::<nest_common::NotFoundException>("NotFoundException"),
+    ]);
+    let addr = app.listenWithHost(0, "127.0.0.1").await.unwrap();
+    let cases = serde_json::from_str::<Vec<CoreHttpParityCase>>(include_str!(
+        "fixtures/core_http_parity.json"
+    ))
+    .unwrap();
+    let mut requests = JoinSet::new();
+    for _ in 0..repeat {
+        for case in cases.iter().cloned() {
+            requests.spawn(async move {
+                let content_type = match case.charset {
+                    Some(ref charset) => format!("application/json; charset={charset}"),
+                    None if case.request.is_some() => "application/json".into(),
+                    None => String::new(),
+                };
+                let (headers, body) = send(
+                    addr,
+                    &case.method,
+                    &case.path,
+                    "localhost",
+                    &content_type,
+                    case.request.as_deref().unwrap_or(""),
+                )
+                .await;
+                let context = (&case.method, &case.path, &case.request);
+                assert_eq!(
+                    headers
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|s| s.parse().ok()),
+                    Some(case.status),
+                    "{context:?}"
+                );
+                let mark = headers
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .find_map(|(n, v)| n.eq_ignore_ascii_case("x-parity-filter").then(|| v.trim()));
+                assert_eq!(mark, case.filter.as_deref(), "{context:?}");
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+                    case.response,
+                    "{context:?}"
+                );
+            });
+        }
+    }
+    while let Some(result) = requests.join_next().await {
+        result.unwrap();
+    }
+    app.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn express_error_and_filter_parity_over_concurrent_sockets() {
+    run_core_http_parity(4, 4).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn express_error_and_filter_parity_on_one_worker() {
+    run_core_http_parity(1, 1).await;
+}

@@ -1,5 +1,5 @@
 use crate::{
-    adapters::{AbstractHttpAdapter, HttpRequest, HttpRouterHooks, HttpValue, ResponseRef},
+    adapters::{AbstractHttpAdapter, HttpRequest, HttpRouterHooks, ResponseRef},
     application_config::ApplicationConfig,
     exceptions::base_exception_filter::HttpError,
     helpers::messages::{
@@ -19,10 +19,7 @@ use crate::{
         router_explorer::RouterExplorer,
     },
 };
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, RwLock},
-};
+use std::sync::{Arc, RwLock};
 pub struct RoutesResolver {
     config: Arc<ApplicationConfig>,
     adapter: Arc<dyn AbstractHttpAdapter>,
@@ -616,18 +613,7 @@ impl RoutesResolver {
         }
         let method = self.adapter.getRequestMethod(&request);
         let url = self.adapter.getRequestUrl(&request);
-        Err(HttpError::Exception {
-            status: 404,
-            response: HttpValue::Object(BTreeMap::from([
-                (
-                    "message".into(),
-                    HttpValue::String(format!("Cannot {method} {url}")),
-                ),
-                ("error".into(), HttpValue::String("Not Found".into())),
-                ("statusCode".into(), HttpValue::Unsigned(404)),
-            ])),
-            errorCode: None,
-        })
+        Err(nest_common::NotFoundException::new(format!("Cannot {method} {url}")).into())
     }
     pub async fn registerNotFoundHandler(
         &self,

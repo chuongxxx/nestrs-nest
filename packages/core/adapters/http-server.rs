@@ -775,7 +775,7 @@ async fn parse_request<B: Body<Data=Bytes> + Send + Unpin>(
                         parsed.body = value;
                         None
                     }
-                    Err(error) => Some(HttpError::new(error.status, error.message)),
+                    Err(error) => Some(error),
                 },
                 Err(error) => Some(error),
             }
@@ -810,6 +810,7 @@ fn parse_form(bytes: &[u8]) -> BTreeMap<String, HttpValue> {
 #[path = "body-codec.rs"]
 mod body_codec;
 use body_codec::parse_body;
+pub(super) use body_codec::map_parser_exception;
 pub use body_codec::{parseLimit, getCharset, decode};
 
 impl NestApplication {
