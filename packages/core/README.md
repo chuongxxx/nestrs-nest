@@ -8,7 +8,7 @@ Create a project with `cargo new hello-nestrs`, then add to `Cargo.toml`:
 
 ```toml
 [dependencies]
-nestrs-nest = "0.2.3"
+nestrs-nest = "0.2.4"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 ```
 
@@ -49,3 +49,10 @@ Use `nestrs-common` (`nest_common`) for shared HTTP exceptions and pipes.
 Explicit DTO validation and Swagger return inference are separate options.
 
 [Source, examples and release setup](https://github.com/nestrust/nestrs-nest#readme)
+
+
+## Import the discovery module
+
+Import the built-in module by type with `#[Module(imports = [DiscoveryModule])]`.
+Its exported `DiscoveryService` remains available through constructor DI.
+Applications using `DiscoveryModule::definition()` continue to work.
