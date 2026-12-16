@@ -1,0 +1,112 @@
+name: Verify and release NestRS Socket.IO
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'packages/websockets/**'
+      - 'packages/platform-socket.io/**'
+      - '.github/locks/socketio.lock'
+      - '.github/scripts/socketio-release.py'
+      - '.github/workflows/release-socketio.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'packages/websockets/**'
+      - 'packages/platform-socket.io/**'
+      - '.github/locks/socketio.lock'
+      - '.github/scripts/socketio-release.py'
+      - '.github/workflows/release-socketio.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: socketio-cratesio-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUSTUP_TOOLCHAIN: '1.90.0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.90.0 --profile minimal
+      - name: Test the candidate pair with the official Socket.IO client
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/socketio-release.py stage-pair "$RUNNER_TEMP/socketio-pair"
+          npm install --prefix "$RUNNER_TEMP/socketio-node" --ignore-scripts --no-audit --fund=false socket.io-client@4.8.1
+          export NODE_PATH="$RUNNER_TEMP/socketio-node/node_modules"
+          cd "$RUNNER_TEMP/socketio-pair"
+          cargo test --locked --workspace --all-targets
+          cargo test --locked -p nestrs-platform-socket-io --test namespace_auth_room -- --ignored --nocapture
+          cargo package --locked -p nestrs-websockets
+
+  publish:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'nestrust/nestrs-nest'
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.90.0 --profile minimal
+      - name: Inspect the exact release versions
+        id: versions
+        run: |
+          set -euo pipefail
+          ws="$(python3 .github/scripts/socketio-release.py status websockets)"
+          platform="$(python3 .github/scripts/socketio-release.py status platform)"
+          printf 'ws=%s\nplatform=%s\n' "$ws" "$platform" >> "$GITHUB_OUTPUT"
+      - name: Prepare the WebSockets package
+        if: steps.versions.outputs.ws == 'false'
+        run: |
+          python3 .github/scripts/socketio-release.py stage-pair "$RUNNER_TEMP/socketio-publish-pair"
+          cd "$RUNNER_TEMP/socketio-publish-pair"
+          cargo package --locked -p nestrs-websockets
+      - id: websockets-oidc
+        if: steps.versions.outputs.ws == 'false'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish WebSockets first
+        if: steps.versions.outputs.ws == 'false'
+        working-directory: ${{ runner.temp }}/socketio-publish-pair
+        run: cargo publish --locked -p nestrs-websockets
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.websockets-oidc.outputs.token }}
+      - name: Confirm exact indexed WebSockets release; verify and package platform using registry only
+        if: steps.versions.outputs.platform == 'false'
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/socketio-release.py await websockets
+          python3 .github/scripts/socketio-release.py stage-registry-platform "$RUNNER_TEMP/socketio-registry-platform"
+          npm install --prefix "$RUNNER_TEMP/socketio-node" --ignore-scripts --no-audit --fund=false socket.io-client@4.8.1
+          export NODE_PATH="$RUNNER_TEMP/socketio-node/node_modules"
+          cd "$RUNNER_TEMP/socketio-registry-platform"
+          cargo update --workspace
+          cargo test --locked --workspace --all-targets
+          cargo test --locked --test namespace_auth_room -- --ignored --nocapture
+          cargo package --locked -p nestrs-platform-socket-io
+      - id: platform-oidc
+        if: steps.versions.outputs.platform == 'false'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish Socket.IO platform
+        if: steps.versions.outputs.platform == 'false'
+        working-directory: ${{ runner.temp }}/socketio-registry-platform
+        run: cargo publish --locked -p nestrs-platform-socket-io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.platform-oidc.outputs.token }}

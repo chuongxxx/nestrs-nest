@@ -19,5 +19,5 @@ pub use hooks::*;
 pub use web_socket_server::WebSocketServer;
 #[path = "ws-response.interface.rs"]
 pub mod ws_response;
-pub use gateway_client::{GatewayClient, GatewayContext};
+pub use gateway_client::{GatewayClient, GatewayContext, GatewayRoomAction};
 pub use ws_response::{GatewayReply, WsResponse};
