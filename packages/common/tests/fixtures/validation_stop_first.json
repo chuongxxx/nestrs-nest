@@ -1,0 +1,12 @@
+{
+  "message": {
+    "name": [
+      "name too short"
+    ],
+    "email": [
+      "invalid email"
+    ]
+  },
+  "error": "Bad Request",
+  "statusCode": 400
+}

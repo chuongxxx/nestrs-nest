@@ -55,6 +55,9 @@ impl AbstractHttpAdapter for HyperHttpAdapter {
     fn getType(&self) -> &'static str {
         "hyper"
     }
+    fn mapException(&self, error: crate::HttpError) -> crate::HttpError {
+        super::http_server::map_parser_exception(error)
+    }
     fn supportsNetworkTransport(&self) -> bool {
         true
     }

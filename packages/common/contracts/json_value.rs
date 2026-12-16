@@ -152,3 +152,110 @@ pub fn takeOptionalDecoded<T: Send + Sync + 'static>(
         takeDecoded::<T>(args, index).map(Some)
     }
 }
+
+/// Internal dispatch used by generated controller bindings. The more specific
+/// reference implementation is selected when the concrete parameter implements
+/// Serde; a native value supplied by the transport or a pipe always wins.
+#[doc(hidden)]
+pub struct AutoRouteArgument<T>(pub std::marker::PhantomData<fn() -> T>);
+
+#[doc(hidden)]
+pub trait AutoRouteDecode {
+    fn decode(self, value: Instance, optional: bool) -> Result<Instance, String>;
+}
+
+impl<T: Send + Sync + 'static> AutoRouteDecode for &AutoRouteArgument<T> {
+    fn decode(self, value: Instance, optional: bool) -> Result<Instance, String> {
+        if optional && isNullJsonArgument(&value) {
+            return Ok(Arc::new(HttpValue::Null));
+        }
+        super::native_response::validateNativeRouteArgument::<T>(value)
+    }
+}
+
+impl<T: DeserializeOwned + Send + Sync + 'static> AutoRouteDecode for &&AutoRouteArgument<T> {
+    fn decode(self, value: Instance, optional: bool) -> Result<Instance, String> {
+        if optional && isNullJsonArgument(&value) {
+            return Ok(Arc::new(HttpValue::Null));
+        }
+        // Preserve native primitives (including range checks and raw bytes)
+        // before considering conversion of a structured or scalar JSON value.
+        match super::native_response::validateNativeRouteArgument::<T>(value.clone()) {
+            Ok(value) => Ok(value),
+            Err(error) if native_scalar::<T>() && value.is::<HttpValue>() => Err(error),
+            Err(_) => decodeJson::<T>(value),
+        }
+    }
+}
+
+fn native_scalar<T: 'static>() -> bool {
+    use std::any::TypeId;
+    let id = TypeId::of::<T>();
+    [
+        TypeId::of::<bool>(),
+        TypeId::of::<String>(),
+        TypeId::of::<f32>(),
+        TypeId::of::<f64>(),
+        TypeId::of::<i8>(),
+        TypeId::of::<i16>(),
+        TypeId::of::<i32>(),
+        TypeId::of::<i64>(),
+        TypeId::of::<i128>(),
+        TypeId::of::<isize>(),
+        TypeId::of::<u8>(),
+        TypeId::of::<u16>(),
+        TypeId::of::<u32>(),
+        TypeId::of::<u64>(),
+        TypeId::of::<u128>(),
+        TypeId::of::<usize>(),
+    ]
+    .contains(&id)
+}
+
+#[doc(hidden)]
+pub trait AutoRouteTake<T>: Sized {
+    fn take(self, args: &mut [Instance], index: usize) -> Result<T, String>;
+
+    fn take_optional(self, args: &mut [Instance], index: usize) -> Result<Option<T>, String> {
+        if isNullJsonArgument(args.get(index).ok_or("route argument index missing")?) {
+            Ok(None)
+        } else {
+            self.take(args, index).map(Some)
+        }
+    }
+}
+
+impl<T: Send + Sync + 'static> AutoRouteTake<T> for &AutoRouteArgument<T> {
+    fn take(self, args: &mut [Instance], index: usize) -> Result<T, String> {
+        takeDecoded(args, index)
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static> AutoRouteTake<T> for &&AutoRouteArgument<T> {
+    fn take(self, args: &mut [Instance], index: usize) -> Result<T, String> {
+        let slot = args.get_mut(index).ok_or("route argument index missing")?;
+        let value = std::mem::replace(slot, Arc::new(()))
+            .downcast::<T>()
+            .map_err(|_| "route argument type mismatch")?;
+        Ok(Arc::try_unwrap(value).unwrap_or_else(|shared| (*shared).clone()))
+    }
+}
+
+#[doc(hidden)]
+pub trait AutoRouteValidation {
+    fn validation(self, optional: bool) -> Option<crate::pipes::NativeDtoValidation>;
+}
+
+impl<T> AutoRouteValidation for &AutoRouteArgument<T> {
+    fn validation(self, _: bool) -> Option<crate::pipes::NativeDtoValidation> {
+        None
+    }
+}
+
+impl<T: DeserializeOwned + serde::Serialize + validator::Validate + Send + Sync + 'static>
+    AutoRouteValidation for &&AutoRouteArgument<T>
+{
+    fn validation(self, optional: bool) -> Option<crate::pipes::NativeDtoValidation> {
+        Some(crate::pipes::NativeDtoValidation::of::<T>(optional))
+    }
+}

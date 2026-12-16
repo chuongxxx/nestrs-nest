@@ -1,0 +1,135 @@
+{
+  "lifecycle": [
+    "init",
+    "bootstrap",
+    "destroy",
+    "before-shutdown",
+    "shutdown"
+  ],
+  "cases": [
+    {
+      "path": "/flow",
+      "name": "Ada",
+      "status": 201,
+      "response": {
+        "name": "Ada|global|class|method|parameter",
+        "steps": [
+          1,
+          2
+        ],
+        "same": true,
+        "trace": [
+          "global-guard",
+          "class-guard",
+          "method-guard",
+          "global:in",
+          "class:in",
+          "method:in",
+          "handler",
+          "method:out",
+          "class:out",
+          "global:out"
+        ]
+      }
+    },
+    {
+      "path": "/flow",
+      "name": "Noah",
+      "status": 201,
+      "response": {
+        "name": "Noah|global|class|method|parameter",
+        "steps": [
+          1,
+          2
+        ],
+        "same": true,
+        "trace": [
+          "global-guard",
+          "class-guard",
+          "method-guard",
+          "global:in",
+          "class:in",
+          "method:in",
+          "handler",
+          "method:out",
+          "class:out",
+          "global:out"
+        ]
+      }
+    },
+    {
+      "path": "/flow",
+      "name": "ignore",
+      "block": true,
+      "status": 403,
+      "response": {
+        "error": {
+          "message": "Forbidden resource",
+          "error": "Forbidden",
+          "statusCode": 403
+        },
+        "trace": [
+          "global-guard",
+          "class-guard",
+          "method-guard"
+        ]
+      }
+    },
+    {
+      "path": "/flow",
+      "name": "reject",
+      "status": 400,
+      "response": {
+        "error": {
+          "message": "pipe rejected",
+          "error": "Bad Request",
+          "statusCode": 400
+        },
+        "trace": [
+          "global-guard",
+          "class-guard",
+          "method-guard",
+          "global:in",
+          "class:in",
+          "method:in"
+        ]
+      }
+    },
+    {
+      "path": "/flow/validated",
+      "name": "Ada",
+      "status": 201,
+      "response": {
+        "name": "Ada",
+        "trace": [
+          "global-guard",
+          "class-guard",
+          "global:in",
+          "class:in",
+          "class:out",
+          "global:out"
+        ]
+      }
+    },
+    {
+      "path": "/flow/validated",
+      "name": "ab",
+      "status": 400,
+      "response": {
+        "error": {
+          "message": [
+            "name too short"
+          ],
+          "error": "Bad Request",
+          "statusCode": 400
+        },
+        "trace": [
+          "global-guard",
+          "class-guard",
+          "global:in",
+          "class:in"
+        ]
+      }
+    }
+  ]
+}

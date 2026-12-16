@@ -173,9 +173,21 @@ async fn send(
     kind: &str,
     body: &str,
 ) -> (String, String) {
+    send_with_headers(addr, method, path, host, kind, body, "").await
+}
+
+async fn send_with_headers(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    host: &str,
+    kind: &str,
+    body: &str,
+    headers: &str,
+) -> (String, String) {
     timeout(Duration::from_secs(5), async {
         let mut stream = TcpStream::connect(addr).await.unwrap();
-        let raw = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n{body}",body.len());
+        let raw = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Type: {kind}\r\n{headers}Content-Length: {}\r\n\r\n{body}",body.len());
         stream.write_all(raw.as_bytes()).await.unwrap();
         let mut response = Vec::new();
         stream.read_to_end(&mut response).await.unwrap();
@@ -437,4 +449,541 @@ async fn explicit_parser_uses_first_matching_type_limit_and_middleware_boundary(
     }
     assert_eq!(count.load(Ordering::SeqCst),13);
     app.close().await.unwrap();
+}
+
+#[derive(Deserialize, Clone)]
+struct CoreHttpParityCase {
+    method: String,
+    path: String,
+    request: Option<String>,
+    charset: Option<String>,
+    status: u16,
+    filter: Option<String>,
+    response: serde_json::Value,
+}
+
+#[derive(Default)]
+struct CoreHttpParityController;
+#[Controller]
+impl CoreHttpParityController {
+    #[Post("parse")]
+    fn parse(&self, #[Body] value: HttpValue) -> HttpValue {
+        value
+    }
+}
+#[Module(controllers = [CoreHttpParityController])]
+#[derive(Default)]
+struct CoreHttpParityModule;
+
+fn marked_exception_filter<T: Send + Sync + 'static>(
+    name: &'static str,
+) -> nest_core::router::interfaces::exceptions_filter_interface::SelectedExceptionFilter {
+    use nest_core::router::interfaces::exceptions_filter_interface::{
+        ExceptionFilterSelector, SelectedExceptionFilter,
+    };
+    SelectedExceptionFilter {
+        selector: ExceptionFilterSelector::forType::<T>(),
+        func: Arc::new(move |_, _, response| {
+            Box::pin(async move {
+                response
+                    .lock()
+                    .unwrap()
+                    .headers
+                    .insert("x-parity-filter".into(), vec![name.to_owned()]);
+                // Same default response as the reference filter calling super.catch().
+                Ok(false)
+            })
+        }),
+    }
+}
+
+async fn run_core_http_parity(workers: usize, repeat: usize) {
+    let app = NestFactory::createHttp(
+        CoreHttpParityModule::definition(),
+        NestFactoryOptions {
+            workers,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    app.useGlobalSelectedFilters(vec![
+        marked_exception_filter::<nest_common::HttpException>("HttpException"),
+        marked_exception_filter::<nest_common::BadRequestException>("BadRequestException"),
+        marked_exception_filter::<nest_common::NotFoundException>("NotFoundException"),
+    ]);
+    let addr = app.listenWithHost(0, "127.0.0.1").await.unwrap();
+    let cases = serde_json::from_str::<Vec<CoreHttpParityCase>>(include_str!(
+        "fixtures/core_http_parity.json"
+    ))
+    .unwrap();
+    let mut requests = JoinSet::new();
+    for _ in 0..repeat {
+        for case in cases.iter().cloned() {
+            requests.spawn(async move {
+                let content_type = match case.charset {
+                    Some(ref charset) => format!("application/json; charset={charset}"),
+                    None if case.request.is_some() => "application/json".into(),
+                    None => String::new(),
+                };
+                let (headers, body) = send(
+                    addr,
+                    &case.method,
+                    &case.path,
+                    "localhost",
+                    &content_type,
+                    case.request.as_deref().unwrap_or(""),
+                )
+                .await;
+                let context = (&case.method, &case.path, &case.request);
+                assert_eq!(
+                    headers
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|s| s.parse().ok()),
+                    Some(case.status),
+                    "{context:?}"
+                );
+                let mark = headers
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .find_map(|(n, v)| n.eq_ignore_ascii_case("x-parity-filter").then(|| v.trim()));
+                assert_eq!(mark, case.filter.as_deref(), "{context:?}");
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+                    case.response,
+                    "{context:?}"
+                );
+            });
+        }
+    }
+    while let Some(result) = requests.join_next().await {
+        result.unwrap();
+    }
+    app.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn express_error_and_filter_parity_over_concurrent_sockets() {
+    run_core_http_parity(4, 4).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn express_error_and_filter_parity_on_one_worker() {
+    run_core_http_parity(1, 1).await;
+}
+
+#[derive(Serialize, Deserialize)]
+struct IncomingUser {
+    name: String,
+}
+type UserInput = IncomingUser;
+
+impl validator_for_tests::Validate for IncomingUser {
+    fn validate(&self) -> Result<(), validator_for_tests::ValidationErrors> {
+        let mut result = validator_for_tests::ValidationErrors::new();
+        if self.name.len() < 3 {
+            result.add(
+                "name",
+                validator_for_tests::ValidationError::new("minimum")
+                    .with_message("name too short".into()),
+            );
+            return Err(result);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct QueryInput {
+    term: String,
+}
+#[derive(Deserialize)]
+struct PathInput {
+    id: String,
+}
+#[derive(Clone)]
+struct NativeValue(String);
+
+fn native_value() -> nest_core::pipes::pipes_consumer::PipeTransform {
+    Arc::new(|_, _| {
+        Box::pin(async { Ok(Arc::new(NativeValue("from pipe".into())) as nest_common::Instance) })
+    })
+}
+
+#[derive(Default)]
+struct AutomaticArguments;
+#[Controller("binding")]
+impl AutomaticArguments {
+    #[Post("validated")]
+    fn validated(&self, #[Body] body: UserInput) -> String {
+        body.name
+    }
+    #[Post("optional")]
+    fn optional(&self, #[Body("user")] body: Option<IncomingUser>) -> String {
+        body.map_or_else(|| "absent".into(), |value| value.name)
+    }
+    #[Get("lookup/:id")]
+    fn lookup(&self, #[Query] query: QueryInput, #[Param] path: Arc<PathInput>) -> String {
+        format!("{}:{}", query.term, path.id)
+    }
+    #[Post("native")]
+    fn native(
+        &self,
+        #[Body(native)]
+        #[UsePipes(native_value())]
+        body: NativeValue,
+    ) -> String {
+        body.0
+    }
+    #[Post("native-auto")]
+    fn native_auto(
+        &self,
+        #[Body]
+        #[UsePipes(native_value())]
+        body: NativeValue,
+    ) -> String {
+        body.0
+    }
+}
+#[Module(controllers=[AutomaticArguments])]
+#[derive(Default)]
+struct AutoModule;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn route_argument_traits_and_validation_do_not_depend_on_the_dto_name() {
+    fn app_options() -> NestFactoryOptions {
+        NestFactoryOptions {
+            workers: 4,
+            ..Default::default()
+        }
+    }
+    async fn start(pipe: nest_common::ValidationPipe) -> (NestApplication, SocketAddr) {
+        let app = NestFactory::createHttp(AutoModule::definition(), app_options())
+            .await
+            .unwrap();
+        app.useGlobalPipes(vec![pipe.pipe()]);
+        let addr = app.listenWithHost(0, "127.0.0.1").await.unwrap();
+        (app, addr)
+    }
+    let (app, addr) = start(nest_common::ValidationPipe::new(
+        nest_common::ValidationPipeOptions {
+            transform: true,
+            ..Default::default()
+        },
+    ))
+    .await;
+    let (other, other_addr) = start(
+        nest_common::ValidationPipe::default().withValidator::<IncomingUser>(|_, _| {
+            vec![nest_common::ValidationError::new("name", "explicit rule")]
+        }),
+    )
+    .await;
+    let cases = [
+        (
+            addr,
+            "POST",
+            "/binding/validated",
+            r#"{"name":"Ada"}"#,
+            201,
+            "Ada",
+        ),
+        (
+            addr,
+            "POST",
+            "/binding/validated",
+            r#"{"name":"ab"}"#,
+            400,
+            r#"{"statusCode":400,"message":["name too short"],"error":"Bad Request"}"#,
+        ),
+        (
+            other_addr,
+            "POST",
+            "/binding/validated",
+            r#"{"name":"Ada"}"#,
+            400,
+            r#"{"statusCode":400,"message":["explicit rule"],"error":"Bad Request"}"#,
+        ),
+        (
+            addr,
+            "POST",
+            "/binding/optional",
+            r#"{"user":{"name":"Ada"}}"#,
+            201,
+            "Ada",
+        ),
+        (addr, "POST", "/binding/optional", r#"{}"#, 201, "absent"),
+        (
+            addr,
+            "GET",
+            "/binding/lookup/42?term=steel",
+            "",
+            200,
+            "steel:42",
+        ),
+        (addr, "POST", "/binding/native", "{}", 201, "from pipe"),
+        (addr, "POST", "/binding/native-auto", "{}", 201, "from pipe"),
+    ];
+    let mut requests = JoinSet::new();
+    for _ in 0..4 {
+        for (addr, method, path, payload, status, expected) in cases {
+            requests.spawn(async move {
+                let (headers, body) =
+                    send(addr, method, path, "localhost", "application/json", payload).await;
+                assert_eq!(
+                    headers
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|v| v.parse::<u16>().ok()),
+                    Some(status),
+                    "{path}: {body}"
+                );
+                if status == 400 {
+                    assert_eq!(
+                        serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+                        serde_json::from_str::<serde_json::Value>(expected).unwrap(),
+                        "{path}"
+                    );
+                } else {
+                    assert_eq!(body, expected, "{path}");
+                }
+            });
+        }
+    }
+    while let Some(joined) = requests.join_next().await {
+        joined.unwrap();
+    }
+    app.close().await.unwrap();
+    other.close().await.unwrap();
+}
+
+#[derive(Default)]
+struct PipelineTrace(std::sync::Mutex<Vec<String>>);
+impl PipelineTrace {
+    fn mark(&self, event: impl Into<String>) {
+        self.0.lock().unwrap().push(event.into());
+    }
+    fn read(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+#[derive(Default)]
+struct PipelineHooks(PipelineTrace);
+#[Injectable]
+impl PipelineHooks {
+    fn onModuleInit(&self) {
+        self.0.mark("init");
+    }
+    fn onApplicationBootstrap(&self) {
+        self.0.mark("bootstrap");
+    }
+    fn onModuleDestroy(&self) {
+        self.0.mark("destroy");
+    }
+    fn beforeApplicationShutdown(&self) {
+        self.0.mark("before-shutdown");
+    }
+    fn onApplicationShutdown(&self) {
+        self.0.mark("shutdown");
+    }
+}
+struct PipelineCounter {
+    request: Arc<HttpRequest>,
+    count: AtomicUsize,
+}
+#[Injectable(scope=REQUEST)]
+impl PipelineCounter {
+    #[Inject]
+    fn new(#[Inject("REQUEST")] request: Arc<HttpRequest>) -> Self {
+        Self {
+            request,
+            count: AtomicUsize::new(0),
+        }
+    }
+    fn tick(&self) -> usize {
+        self.count.fetch_add(1, Ordering::SeqCst) + 1
+    }
+}
+fn trace_guard(label: &'static str, can_block: bool) -> nest_core::guards::guards_consumer::Guard {
+    Arc::new(move |context| {
+        Box::pin(async move {
+            let request = context.getTypedArg::<HttpRequest>(0).unwrap();
+            if request.extensions.get::<PipelineTrace>().is_none() {
+                request.extensions.insert(PipelineTrace::default());
+            }
+            request
+                .extensions
+                .get::<PipelineTrace>()
+                .unwrap()
+                .mark(label);
+            Ok(!can_block || request.header("x-block") != Some("yes"))
+        })
+    })
+}
+fn trace_interceptor(label: &'static str, outer: bool) -> nest_common::NestInterceptor {
+    Arc::new(move |context, next| {
+        Box::pin(async move {
+            let request = context.getTypedArg::<HttpRequest>(0).unwrap();
+            let trace = request.extensions.get::<PipelineTrace>().unwrap();
+            trace.mark(format!("{label}:in"));
+            let value = next().await?;
+            if value.is::<nest_common::RouteFailure>() {
+                return Ok(value);
+            }
+            trace.mark(format!("{label}:out"));
+            if outer {
+                let mut result = value.downcast_ref::<serde_json::Value>().unwrap().clone();
+                result["trace"] = serde_json::json!(trace.read());
+                Ok(Arc::new(result) as nest_common::Instance)
+            } else {
+                Ok(value)
+            }
+        })
+    })
+}
+fn trace_pipe(label: &'static str) -> nest_core::pipes::pipes_consumer::PipeTransform {
+    Arc::new(move |value, _| {
+        Box::pin(async move {
+            let Some(HttpValue::String(name)) = value.downcast_ref::<HttpValue>() else {
+                return Ok(value);
+            };
+            if label == "parameter" && name.starts_with("reject|") {
+                return Ok(Arc::new(nest_common::RouteFailure(
+                    nest_common::BadRequestException::new("pipe rejected").into(),
+                )) as nest_common::Instance);
+            }
+            Ok(Arc::new(HttpValue::String(format!("{name}|{label}"))) as nest_common::Instance)
+        })
+    })
+}
+struct PipelineController(Arc<PipelineCounter>, Arc<PipelineCounter>);
+#[Controller("flow")]
+#[UseGuards(trace_guard("class-guard", false))]
+#[UseInterceptors(trace_interceptor("class", false))]
+#[UsePipes(trace_pipe("class"))]
+impl PipelineController {
+    #[Inject]
+    fn new(left: Arc<PipelineCounter>, right: Arc<PipelineCounter>) -> Self {
+        Self(left, right)
+    }
+
+    #[Post]
+    #[UseGuards(trace_guard("method-guard", true))]
+    #[UseInterceptors(trace_interceptor("method", false))]
+    #[UsePipes(trace_pipe("method"))]
+    fn write(&self, #[Body("name", trace_pipe("parameter"))] name: String) -> serde_json::Value {
+        self.0
+            .request
+            .extensions
+            .get::<PipelineTrace>()
+            .unwrap()
+            .mark("handler");
+        serde_json::json!({"name": name, "steps": [self.0.tick(), self.1.tick()], "same": Arc::ptr_eq(&self.0, &self.1)})
+    }
+
+    #[Post("validated")]
+    fn validated(&self, #[Body] body: IncomingUser) -> serde_json::Value {
+        serde_json::json!({"name": body.name})
+    }
+}
+#[Module(providers=[PipelineCounter, PipelineHooks],controllers=[PipelineController])]
+#[derive(Default)]
+struct PipelineModule;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn matches_nestjs_pipeline_request_scope_and_lifecycle() {
+    use nest_core::router::interfaces::exceptions_filter_interface::{
+        ExceptionFilterSelector, SelectedExceptionFilter,
+    };
+    let app = NestFactory::createHttp(
+        PipelineModule::definition(),
+        NestFactoryOptions {
+            workers: 4,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let hooks = app
+        .get(&nest_common::InjectionToken::of::<PipelineHooks>(), None)
+        .unwrap()
+        .one()
+        .unwrap()
+        .downcast::<PipelineHooks>()
+        .unwrap();
+    app.useGlobalGuards(vec![trace_guard("global-guard", false)]);
+    app.useGlobalInterceptors(vec![trace_interceptor("global", true)]);
+    app.useGlobalPipes(vec![
+        nest_common::ValidationPipe::new(nest_common::ValidationPipeOptions {
+            transform: true,
+            ..Default::default()
+        })
+        .pipe(),
+        trace_pipe("global"),
+    ]);
+    app.useGlobalSelectedFilters(vec![SelectedExceptionFilter {
+        selector: ExceptionFilterSelector::forType::<nest_common::HttpException>(),
+        func: Arc::new(|error, request, response| {
+            Box::pin(async move {
+                let nest_common::HttpError::Exception { response: body, .. } =
+                    error.responseError()
+                else {
+                    panic!("HTTP exception lost its response")
+                };
+                let trace = request.extensions.get::<PipelineTrace>().unwrap().read();
+                let payload = serde_json::json!({
+                    "error": nest_common::contracts::json_value::to_json(body)?,
+                    "trace": trace,
+                });
+                let mut response = response.lock().unwrap();
+                response.status = Some(error.status());
+                response.body = Some(Arc::new(nest_common::contracts::json_value::from_json(
+                    payload,
+                )?));
+                response.sent = true;
+                Ok(true)
+            })
+        }),
+    }]);
+    let addr = app.listenWithHost(0, "127.0.0.1").await.unwrap();
+    let golden: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/http_pipeline_parity.json")).unwrap();
+    let mut requests = JoinSet::new();
+    for _ in 0..4 {
+        for case in golden["cases"].as_array().unwrap().iter().cloned() {
+            requests.spawn(async move {
+                let payload = serde_json::json!({"name":case["name"]}).to_string();
+                let block = if case["block"] == true {
+                    "X-Block: yes\r\n"
+                } else {
+                    ""
+                };
+                let (headers, body) = send_with_headers(
+                    addr,
+                    "POST",
+                    case["path"].as_str().unwrap(),
+                    "localhost",
+                    "application/json",
+                    &payload,
+                    block,
+                )
+                .await;
+                let status = headers
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|s| s.parse::<u64>().ok());
+                assert_eq!(status, case["status"].as_u64(), "{case:?}: {body}");
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+                    case["response"],
+                    "{case:?}"
+                );
+            });
+        }
+    }
+    while let Some(result) = requests.join_next().await {
+        result.unwrap();
+    }
+    app.close().await.unwrap();
+    assert_eq!(serde_json::json!(hooks.0.read()), golden["lifecycle"]);
 }

@@ -1,0 +1,155 @@
+[
+  {
+    "method": "POST",
+    "path": "/parse",
+    "request": "{\"name\":\"Ada\"}",
+    "status": 201,
+    "filter": null,
+    "response": {
+      "name": "Ada"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/parse",
+    "request": "{",
+    "status": 400,
+    "filter": "BadRequestException",
+    "response": {
+      "message": "Expected property name or '}' in JSON at position 1 (line 1 column 2)",
+      "error": "Bad Request",
+      "statusCode": 400
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/parse",
+    "request": "[",
+    "status": 400,
+    "filter": "BadRequestException",
+    "response": {
+      "message": "Unexpected end of JSON input",
+      "error": "Bad Request",
+      "statusCode": 400
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/parse",
+    "request": "{\"name\":",
+    "status": 400,
+    "filter": "BadRequestException",
+    "response": {
+      "message": "Unexpected end of JSON input",
+      "error": "Bad Request",
+      "statusCode": 400
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/parse",
+    "request": "{\n  name:1}",
+    "status": 400,
+    "filter": "BadRequestException",
+    "response": {
+      "message": "Expected property name or '}' in JSON at position 4 (line 2 column 3)",
+      "error": "Bad Request",
+      "statusCode": 400
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/parse",
+    "request": "{\"é\":1,}",
+    "status": 400,
+    "filter": "BadRequestException",
+    "response": {
+      "message": "Expected double-quoted property name in JSON at position 7 (line 1 column 8)",
+      "error": "Bad Request",
+      "statusCode": 400
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/parse",
+    "request": "{\"🚀\":1,}",
+    "status": 400,
+    "filter": "BadRequestException",
+    "response": {
+      "message": "Expected double-quoted property name in JSON at position 8 (line 1 column 9)",
+      "error": "Bad Request",
+      "statusCode": 400
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/parse",
+    "request": "[]x",
+    "status": 400,
+    "filter": "BadRequestException",
+    "response": {
+      "message": "Unexpected non-whitespace character after JSON at position 2 (line 1 column 3)",
+      "error": "Bad Request",
+      "statusCode": 400
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/parse",
+    "request": "{\"name\":\"x",
+    "status": 400,
+    "filter": "BadRequestException",
+    "response": {
+      "message": "Unterminated string in JSON at position 10 (line 1 column 11)",
+      "error": "Bad Request",
+      "statusCode": 400
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/parse",
+    "request": "{\"name\" 1}",
+    "status": 400,
+    "filter": "BadRequestException",
+    "response": {
+      "message": "Expected ':' after property name in JSON at position 8 (line 1 column 9)",
+      "error": "Bad Request",
+      "statusCode": 400
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/parse",
+    "request": "{\"name\":1 x}",
+    "status": 400,
+    "filter": "BadRequestException",
+    "response": {
+      "message": "Expected ',' or '}' after property value in JSON at position 10 (line 1 column 11)",
+      "error": "Bad Request",
+      "statusCode": 400
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/absent?key=one",
+    "status": 404,
+    "filter": "NotFoundException",
+    "response": {
+      "message": "Cannot GET /absent?key=one",
+      "error": "Not Found",
+      "statusCode": 404
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/parse",
+    "request": "{}",
+    "charset": "iso-8859-1",
+    "status": 415,
+    "filter": "HttpException",
+    "response": {
+      "statusCode": 415,
+      "message": "unsupported charset \"ISO-8859-1\""
+    }
+  }
+]

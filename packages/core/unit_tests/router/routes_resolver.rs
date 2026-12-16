@@ -31,10 +31,12 @@ async fn not_found_uses_method_and_url_from_adapter() {
         .invokeNotFound(request, response)
         .await
         .unwrap_err();
+    assert!(error.typedCause::<nest_common::NotFoundException>().is_some());
     let HttpError::Exception {
+        status: 404,
         response: HttpValue::Object(body),
         ..
-    } = error
+    } = error.responseError()
     else {
         panic!("expected a structured not-found error");
     };
