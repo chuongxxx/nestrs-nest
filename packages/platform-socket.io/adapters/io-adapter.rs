@@ -1,6 +1,9 @@
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::{Response, StatusCode, header::ORIGIN};
+use hyper::{
+    Response, StatusCode,
+    header::{AUTHORIZATION, ORIGIN},
+};
 use nest_core::{
     AbstractHttpAdapter, ApplicationConfig, NativeWebSocketAdapter, NestApplicationContext,
     adapters::{
@@ -9,15 +12,21 @@ use nest_core::{
     },
 };
 use nest_websockets::{
-    BaseWsExceptionFilter, GatewayClient, GatewayReply, WebSocketsController, WsException,
+    BaseWsExceptionFilter, GatewayClient, GatewayReply, GatewayRoomAction, WebSocketsController,
+    WsException,
 };
 use serde_json::Value;
 use socketioxide::{
     SocketIo,
     extract::{AckSender, SocketRef, TryData},
+    handler::ConnectHandler,
 };
 use std::{
+    any::Any,
+    collections::BTreeMap,
+    future::Future,
     io,
+    pin::Pin,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
@@ -46,6 +55,40 @@ impl Default for IoAdapterOptions {
     }
 }
 
+type Principal = Arc<dyn Any + Send + Sync>;
+#[derive(Clone)]
+struct VerifiedPrincipal(Principal);
+type Verify =
+    Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Option<Principal>> + Send>> + Send + Sync>;
+
+fn authorization(socket: &SocketRef, auth: Option<Value>) -> Result<String, &'static str> {
+    let token = match auth
+        .as_ref()
+        .and_then(|auth| auth.get("token"))
+        .filter(|token| !token.is_null())
+    {
+        Some(token) => token.as_str(),
+        None => socket
+            .req_parts()
+            .headers
+            .get(AUTHORIZATION)
+            .and_then(|header| header.to_str().ok()),
+    };
+    let token = token
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .ok_or("Authentication token is missing")?;
+    if token
+        .split_whitespace()
+        .next()
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("Bearer"))
+    {
+        Ok(token.to_owned())
+    } else {
+        Ok(format!("Bearer {token}"))
+    }
+}
+
 struct Attachment {
     io: SocketIo,
     config: Weak<ApplicationConfig>,
@@ -59,6 +102,7 @@ pub struct IoAdapter {
     children: Arc<Mutex<Vec<(nest_websockets::DedicatedListener, Self)>>>,
     gateways: Arc<WebSocketsController>,
     options: IoAdapterOptions,
+    auth: BTreeMap<String, Verify>,
     accepting: Arc<AtomicBool>,
     attachment: Arc<Mutex<Option<Attachment>>>,
 }
@@ -73,10 +117,34 @@ impl IoAdapter {
             children: Default::default(),
             gateways,
             options,
+            auth: BTreeMap::new(),
             accepting: Arc::new(AtomicBool::new(false)),
             attachment: Arc::new(Mutex::new(None)),
         }
     }
+    /// Optionally apply a server-side verifier before a Socket.IO namespace accepts a client.
+    /// The verifier receives a Bearer authorization value and returns only a typed principal.
+    /// Neither the raw credentials nor verifier-specific errors are stored on the gateway client.
+    pub fn withNamespaceAuth<P, F, Fut>(mut self, namespace: impl Into<String>, verify: F) -> Self
+    where
+        P: Any + Send + Sync,
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<P>> + Send + 'static,
+    {
+        self.auth.insert(
+            namespace.into(),
+            Arc::new(move |credential| {
+                let verification = verify(credential);
+                Box::pin(async move {
+                    verification
+                        .await
+                        .map(|principal| Arc::new(principal) as Principal)
+                })
+            }),
+        );
+        self
+    }
+
     pub fn getServer(&self) -> Option<SocketIo> {
         self.attachment
             .lock()
@@ -112,7 +180,9 @@ impl IoAdapter {
             let attachment = Arc::downgrade(&self.attachment);
             let capacity = self.options.maxBufferSize;
             let concurrency = self.options.maxConcurrentMessages;
-            io.ns(namespace, move |socket: SocketRef| {
+            let gate = self.auth.get(&namespace).cloned();
+            let gate_accepting = accepting.clone();
+            let attach = move |socket: SocketRef| {
                 if accepting.load(Ordering::Acquire) {
                     attachSocket(
                         socket,
@@ -124,7 +194,33 @@ impl IoAdapter {
                 } else {
                     let _ = socket.disconnect();
                 }
-            });
+            };
+            if let Some(gate) = gate {
+                io.ns(
+                    namespace,
+                    attach.with(
+                        move |socket: SocketRef, TryData(auth): TryData<Option<Value>>| {
+                            let gate = gate.clone();
+                            let accepting = gate_accepting.clone();
+                            async move {
+                                if !accepting.load(Ordering::Acquire) {
+                                    return Err("Socket.IO adapter is not accepting connections");
+                                }
+                                let raw =
+                                    authorization(&socket, auth.map_err(|_| "Invalid token")?)?;
+                                let principal = gate(raw).await.ok_or("Invalid token")?;
+                                if !accepting.load(Ordering::Acquire) {
+                                    return Err("Socket.IO adapter is not accepting connections");
+                                }
+                                socket.extensions.insert(VerifiedPrincipal(principal));
+                                Ok(())
+                            }
+                        },
+                    ),
+                );
+            } else {
+                io.ns(namespace, attach);
+            }
         }
 
         let origins = self.options.allowedOrigins.clone().map(Arc::new);
@@ -220,6 +316,17 @@ impl NativeWebSocketAdapter for IoAdapter {
         let adapter = self.clone();
         Box::pin(async move {
             let groups = adapter.gateways.discoverListeners(&app)?;
+            let mut registered = adapter.gateways.getNamespaces();
+            registered.extend(
+                groups
+                    .values()
+                    .flat_map(|controller| controller.getNamespaces()),
+            );
+            if adapter.auth.keys().any(|name| !registered.contains(name)) {
+                return Err(
+                    "Socket.IO authentication configured for an unregistered namespace".into(),
+                );
+            }
             let mut children = Vec::new();
             for (port, controller) in groups {
                 let mut options = adapter.listeners.get(&port).cloned().unwrap_or_default();
@@ -229,7 +336,8 @@ impl NativeWebSocketAdapter for IoAdapter {
                     }
                     options.host = host.to_owned();
                 }
-                let child = Self::new(controller, adapter.options.clone());
+                let mut child = Self::new(controller, adapter.options.clone());
+                child.auth = adapter.auth.clone();
 
                 let service = child.attach(&Arc::new(ApplicationConfig::new(None)))?;
                 let listener = nest_websockets::DedicatedListener::bindWithOptions(
@@ -298,8 +406,9 @@ fn attachSocket(
 ) {
     let namespace = socket.ns().to_owned();
     let id = socket.id;
-    let client = GatewayClient::new(id.to_string(), namespace.clone(), {
+    let mut client = GatewayClient::new(id.to_string(), namespace.clone(), {
         let namespace = namespace.clone();
+        let attachment = attachment.clone();
         move |event| {
             let (attachment, namespace) = (attachment.clone(), namespace.clone());
             async move {
@@ -318,6 +427,41 @@ fn attachSocket(
                     .emit(&event.event, &event.data)
                     .map_err(|error| WsException::new(error.to_string()))
             }
+        }
+    });
+    if let Some(VerifiedPrincipal(principal)) = socket.extensions.remove::<VerifiedPrincipal>() {
+        client = client.withVerifiedPrincipal(principal);
+    }
+    let namespace_for_room = namespace.clone();
+    client = client.withRoomHandler(move |action| {
+        let (attachment, namespace) = (attachment.clone(), namespace_for_room.clone());
+        async move {
+            let io = attachment.upgrade().and_then(|current| {
+                current
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|attached| attached.io.clone())
+            });
+            let namespace = io
+                .and_then(|io| io.of(namespace))
+                .ok_or_else(|| WsException::new("Socket.IO namespace is closed"))?;
+            match action {
+                GatewayRoomAction::Join(room) => namespace
+                    .get_socket(id)
+                    .ok_or_else(|| WsException::new("Socket.IO connection is closed"))?
+                    .join(room),
+                GatewayRoomAction::Leave(room) => namespace
+                    .get_socket(id)
+                    .ok_or_else(|| WsException::new("Socket.IO connection is closed"))?
+                    .leave(room),
+                GatewayRoomAction::Emit(room, event) => namespace
+                    .to(room)
+                    .emit(&event.event, &event.data)
+                    .await
+                    .map_err(|error| WsException::new(error.to_string()))?,
+            }
+            Ok(())
         }
     });
     let (sender, mut messages) = mpsc::channel::<(String, Value, AckSender)>(capacity);

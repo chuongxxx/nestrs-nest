@@ -53,7 +53,7 @@ pub mod interfaces;
 pub mod web_sockets_controller;
 pub use exceptions::{BaseWsExceptionFilter, WsException};
 pub use gateway::{Gateway, GatewayHandler, GatewayHook};
-pub use interfaces::{GatewayClient, GatewayContext, GatewayReply, WsResponse};
+pub use interfaces::{GatewayClient, GatewayContext, GatewayRoomAction, GatewayReply, WsResponse};
 pub use web_sockets_controller::WebSocketsController;
 
 #[path = "dedicated-listener.rs"]
