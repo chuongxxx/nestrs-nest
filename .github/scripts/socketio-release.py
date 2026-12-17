@@ -16,7 +16,7 @@ PLATFORM = "packages/platform-socket.io"
 LOCK = ROOT / ".github/locks/socketio.lock"
 PINNED = {
     "nestrs-common": "0.1.3",
-    "nestrs-nest": "0.2.3",
+    "nestrs-nest": "0.2.4",
     "nestrs-nest-macros": "0.2.3",
     "nestrs-testing": "0.1.2",
 }
