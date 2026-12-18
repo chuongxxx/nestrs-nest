@@ -15,8 +15,6 @@ WEBSOCKETS = "packages/websockets"
 PLATFORM = "packages/platform-socket.io"
 LOCK = ROOT / ".github/locks/socketio.lock"
 PINNED = {
-    "nestrs-common": "0.1.3",
-    "nestrs-nest": "0.2.4",
     "nestrs-nest-macros": "0.2.3",
     "nestrs-testing": "0.1.2",
 }
@@ -40,7 +38,11 @@ def stage(destination, registry_platform):
         lines = []
         for line in manifest.read_text().splitlines(keepends=True):
             match = DEPENDENCY.search(line)
-            if match and match[1] in PINNED:
+            # Keep the compatible manifest ranges for Common and Core. The
+            # release lockfile selects the exact versions exercised by CI.
+            if match and match[1] in {"nestrs-common", "nestrs-nest"}:
+                line = PATH.sub("", line)
+            elif match and match[1] in PINNED:
                 line = VERSION.sub(f'version = "={PINNED[match[1]]}"', PATH.sub("", line))
             elif match and match[1] == ws["name"] and registry_platform:
                 line = VERSION.sub(f'version = "={ws["version"]}"', PATH.sub("", line))
