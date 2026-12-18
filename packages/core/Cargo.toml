@@ -1,6 +1,6 @@
 [package]
 name = "nestrs-nest"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT"
@@ -16,7 +16,7 @@ path = "index.rs"
 
 [dependencies]
 indexmap = "2.14"
-nest-common = { package = "nestrs-common", path = "../common", version = "0.1.3" }
+nest-common = { package = "nestrs-common", path = "../common", version = "0.1.4" }
 nest-macros = { package = "nestrs-nest-macros", path = "../../../nestrs-nest-macros", version = "0.2.3", features = ["typed-http-binding"] }
 
 # Digest for dynamic module identities.

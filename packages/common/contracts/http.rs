@@ -264,7 +264,29 @@ pub struct RequestMount {
 tokio::task_local! {
     static ACTIVE_MOUNT: Option<(Arc<HttpRequest>,Arc<RequestMount>)>;
 }
+struct MiddlewareBody(HttpValue);
+
 impl HttpRequest {
+    /// Replace the parsed body for subsequent middleware and route handlers.
+    /// Call before next(). The current snapshot and raw wire bytes stay unchanged.
+    pub fn setBody(&self, body: HttpValue) {
+        self.extensions.insert(MiddlewareBody(body));
+    }
+
+    /// Capture pending middleware updates at a request pipeline boundary.
+    #[doc(hidden)]
+    pub fn withMiddlewareBody(self: &Arc<Self>) -> Arc<Self> {
+        let Some(body) = self.extensions.get::<MiddlewareBody>() else {
+            return self.clone();
+        };
+        if self.body == body.0 {
+            return self.clone();
+        }
+        let mut snapshot = self.as_ref().clone();
+        snapshot.body = body.0.clone();
+        Arc::new(snapshot)
+    }
+
     #[doc(hidden)]
     pub async fn scopeMount<F: std::future::Future>(
         mount: Option<(Arc<Self>, Arc<RequestMount>)>,
