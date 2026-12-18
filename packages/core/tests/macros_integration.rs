@@ -1865,3 +1865,33 @@ fn root_barrel_exposes_native_framework_contracts() {
     type_contract::<RouterModule>();
     type_contract::<SerializedGraph>();
 }
+
+#[test]
+fn middleware_body_updates_reach_the_next_handler_and_body_binding() {
+    let app = app::<Root>();
+    app.getConfig().enableVersioning(VersioningOptions {
+        strategy: VersioningType::Uri,
+        defaultVersion: vec![],
+    });
+    app.useMiddleware(vec![
+        Arc::new(|req, _, next| {
+            if let HttpValue::String(value) = &req.body {
+                req.setBody(HttpValue::from(value.trim()));
+            }
+            next()
+        }),
+        Arc::new(|req, _, next| {
+            assert_eq!(req.body, HttpValue::from("message"));
+            assert_eq!(req.rawBody, b"  message  ");
+            req.setBody(HttpValue::from("updated"));
+            next()
+        }),
+    ]).unwrap();
+    let mut req = HttpRequest::new("POST", "/v2/hello/echo");
+    req.body = HttpValue::from("  message  ");
+    req.rawBody = b"  message  ".to_vec();
+    let response = block_on(app.dispatch(req)).unwrap();
+    assert_eq!(response.status, Some(202));
+    assert_eq!(value(&response), HttpValue::from("updated"));
+    block_on(app.close()).unwrap();
+}

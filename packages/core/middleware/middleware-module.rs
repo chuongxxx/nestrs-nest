@@ -467,7 +467,7 @@ impl MiddlewareModule {
                     handler.clone(),
                 );
                 let current = current.clone();
-                let (req, res) = (req.clone(), res.clone());
+                let (req, res) = (req.withMiddlewareBody(), res.clone());
                 Box::pin(async move {
                     // 0: active, 1: next entered, 2: middleware ended/cancelled.
                     struct NextLease(Arc<AtomicU8>, tokio::sync::watch::Sender<bool>);

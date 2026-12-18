@@ -1664,7 +1664,7 @@ impl NestApplication {
             let versioning = versioning.clone();
             Arc::new(move || {
                 let route_error = route_error.clone();
-                let mut req = req.clone();
+                let mut req = req.withMiddlewareBody();
                 let res = res.clone();
                 let mut route = route.clone();
                 let routes = routes.clone();
